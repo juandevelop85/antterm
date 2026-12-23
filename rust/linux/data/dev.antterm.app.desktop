@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=antTerm
+GenericName=Terminal
+Comment=Terminal con panel Git
+Exec=antterm
+Icon=dev.antterm.app
+Terminal=false
+StartupNotify=true
+Categories=System;TerminalEmulator;GTK;
+Keywords=shell;consola;terminal;git;

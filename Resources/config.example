@@ -1,0 +1,44 @@
+# Configuración de antTerm. Formato: clave = valor. Un valor vacío restaura el predeterminado.
+# Recarga con ⌘⇧, (menú antTerm ▸ Recargar configuración).
+
+# font-family = Menlo
+# font-size = 13
+
+# Temas: ant-dark, ant-light, ant-contrast. También: light:ant-light,dark:ant-dark
+# theme = ant-dark
+# background = #14171f
+# foreground = #d8dee9
+# cursor-color = #8fb8ff
+# selection-background = #33415c
+# palette = 4=#7aa2f7
+
+# cursor-style: block, bar, underline
+# cursor-style = block
+# cursor-style-blink = true
+
+# window-padding-x = 8
+# window-padding-y = 6
+# window-width = 100
+# window-height = 30
+# background-opacity = 1
+# unfocused-split-opacity = 0.75
+# adjust-cell-height = 0
+
+# scrollback-limit-lines = 10000
+# macos-option-as-alt: false, true, left, right
+# macos-option-as-alt = false
+# copy-on-select = false
+# confirm-close-surface = true
+# clipboard-paste-protection = true
+# bold-is-bright = false
+# command = /bin/zsh -l
+# working-directory = ~
+
+# git-panel: auto (aparece al entrar en un repositorio) o hidden (solo con ⌘⌥G)
+# git-panel = auto
+# git-panel-width = 360
+# Consultar en GitHub la PR de la rama actual mediante gh
+# git-pull-requests = true
+
+# keybind = cmd+shift+e=equalize_splits
+# keybind = cmd+k=unbind
