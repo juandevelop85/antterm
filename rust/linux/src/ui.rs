@@ -8,6 +8,8 @@ thread_local! {
     /// La prueba de humo responde por sí misma a las confirmaciones.
     pub static AUTO_ANSWER: RefCell<Option<String>> = const { RefCell::new(None) };
     static DARK: Cell<bool> = const { Cell::new(true) };
+    /// Si el tema del terminal en uso es oscuro; la interfaz lo sigue.
+    static DARK_UI: Cell<bool> = const { Cell::new(true) };
     static CSS: gtk::CssProvider = gtk::CssProvider::new();
 }
 
@@ -103,7 +105,14 @@ window.antterm paned > separator {{ background: {line}; min-width: 1px; }}
         }
     });
     if let Some(s) = gtk::Settings::default() {
-        s.set_gtk_application_prefer_dark_theme(dark)
+        // GTK 4.20 sustituye el ajuste antiguo por este.
+        let new = s.find_property("gtk-interface-color-scheme")
+            .and_then(|p| glib::EnumClass::with_type(p.value_type())?.to_value_by_nick(if dark { "dark" } else { "light" }));
+        match new {
+            Some(v) => s.set_property_from_value("gtk-interface-color-scheme", &v),
+            None => s.set_gtk_application_prefer_dark_theme(dark),
+        }
+        DARK_UI.set(dark)
     }
 }
 
@@ -182,7 +191,7 @@ pub fn show_diff(at: &impl IsA<gtk::Widget>, title: &str, text: &str) -> gtk::Wi
     let v = gtk::TextView::builder().editable(false).cursor_visible(false).monospace(true).left_margin(12).right_margin(12).top_margin(8).build();
     v.add_css_class("ant-diff");
     let b = v.buffer();
-    let dark = gtk::Settings::default().is_some_and(|s| s.is_gtk_application_prefer_dark_theme());
+    let dark = DARK_UI.get();
     let tag = |n: &str, fg: &str, bg: Option<&str>| {
         let t = gtk::TextTag::builder().name(n).foreground(fg).build();
         t.set_paragraph_background(bg);

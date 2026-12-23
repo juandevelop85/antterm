@@ -5,7 +5,7 @@ binary, out = sys.argv[1:3]
 os.makedirs(out, exist_ok=True)
 os.chdir(os.environ["HOME"])
 W = os.environ["HOME"]
-open(".bashrc", "w").write("PS1='$ '\n")
+open(".bash_profile", "w").write("PS1='$ '; echo si > listo\n")
 bad = 0
 
 def key(*a): sp.run(["wtype", *a], check=True); time.sleep(0.12)
@@ -61,7 +61,14 @@ def check(name, f):
 # Un teclado siempre conectado: al aparecer uno nuevo se perdería la primera tecla de cada orden.
 keyboard = sp.Popen(["wtype", "-s", "600000"]); pointer = Pointer(); pointer.set(600, 700); time.sleep(0.3)
 app = sp.Popen([binary, "-d", W], stderr=open(W + "/app.log", "w"))
-time.sleep(1.5)
+
+end = time.time() + 20  # el shell avisa cuando arranca; antes se perderían las teclas
+while read("listo") != "si" and time.time() < end: time.sleep(0.05)
+time.sleep(1)
+# sway no da el foco a un teclado virtual hasta que pulsa algo, y esas primeras teclas se pierden:
+# se repite una orden hasta que llega. Desde ahí, cualquier tecla perdida cuenta como fallo.
+end = time.time() + 15
+while read("arranque") != "si" and time.time() < end: combo("ctrl", "u"); enter("echo si > arranque"); time.sleep(0.3)
 enter("echo 'ñandú €' > texto"); check("teclea texto con acentos", lambda: read("texto") == "ñandú €")
 enter("tty > t1"); check("shell en un PTY", lambda: read("t1").startswith("/dev/pts/"))
 enter("sleep 50; echo st=$? > st"); time.sleep(0.4); combo("ctrl", "c")

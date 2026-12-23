@@ -287,6 +287,9 @@ impl TerminalView {
     fn font(&self) -> Rc<FontSet> {
         self.imp().font.borrow().clone().unwrap()
     }
+    pub fn font_is_fixed(&self) -> bool {
+        self.font().is_fixed()
+    }
     fn update_font(&self) {
         let (i, c) = (self.imp(), self.config());
         let f = FontSet::new(self.create_pango_context(), &c.font_family, i.font_size.get(), self.device_scale(), c.cell_height_adjust);

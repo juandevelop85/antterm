@@ -154,13 +154,33 @@ Requisitos: Rust con Cargo (probado con 1.98), GTK 4.12 o posterior con sus arch
 linux/install.sh
 ```
 
-Instala el programa, el icono y la entrada del menú en `~/.local`. En Debian los paquetes son `libgtk-4-dev pkg-config git`. En NixOS y antOS hacen falta `cargo rustc gcc pkg-config gtk4`; no se ha probado allí ni hay todavía un paquete Nix.
+Instala el programa, el icono y la entrada del menú en `~/.local`. En Debian los paquetes son `libgtk-4-dev pkg-config git`. En NixOS usa el paquete de abajo.
 
 ```bash
 antterm --working-directory ~/proyecto
 ```
 
 `antterm -e programa` abre ese programa en lugar del shell.
+
+### Paquete Nix y antOS
+
+`rust/` es un flake con el paquete `antterm` y un overlay. `flake.lock` fija el mismo nixpkgs que antOS. Para construirlo en Linux:
+
+```bash
+nix build path:./rust
+```
+
+Para que sea la terminal de antOS, añade antTerm como entrada en su `flake.nix` y selecciónala en la opción que ya existe:
+
+```nix
+inputs.antterm = { url = "path:/ruta/a/NovaTerminal/rust"; inputs.nixpkgs.follows = "nixpkgs"; };
+
+# en los módulos de la máquina:
+nixpkgs.overlays = [ antterm.overlays.default ];
+services.antos.desktop.terminal = pkgs.antterm;
+```
+
+El nombre `antterm` debe figurar también en los argumentos de `outputs`. Con una ruta local solo se construye en ese equipo; para la ISO o la CI de antOS, antTerm tendrá que estar en un repositorio Git accesible.
 
 ### Atajos
 
@@ -203,8 +223,16 @@ Tools/test-linux.sh
 Necesita Podman. La primera vez crea una imagen a partir de `rust:slim` con paquetes de Debian ([linux/Containerfile](linux/Containerfile)). Ejecuta tres grupos y guarda capturas en `build/pruebas-linux`:
 
 - **Motor:** 79 pruebas, las mismas de Swift adaptadas. Pasan en Linux y en macOS. La de Neovim se omite si no está instalado, como en ese contenedor.
-- **App por dentro:** 67 comprobaciones de terminal, pestañas, divisiones y panel Git, con repositorios temporales y un `gh` simulado.
+- **App por dentro:** 68 comprobaciones de terminal, pestañas, divisiones y panel Git, con repositorios temporales y un `gh` simulado.
 - **Teclado y ratón:** 24 comprobaciones con un teclado y un ratón virtuales en un escritorio Wayland (sway) sin pantalla.
+
+Para construir el paquete Nix en un contenedor y pasar los dos últimos grupos con el resultado (capturas en `build/pruebas-nix`):
+
+```bash
+Tools/test-nix.sh
+```
+
+Usa el nixpkgs incluido en la imagen `nixos/nix` (GTK 4.24), no el fijado en `flake.lock`.
 
 Velocidad del motor en un M3 Pro con la misma entrada (mejor de 5; mide el análisis, sin dibujar):
 
@@ -215,7 +243,7 @@ Velocidad del motor en un M3 Pro con la misma entrada (mejor de 5; mide el anál
 
 ### Límites propios de Linux
 
-- Solo se ha probado en Debian 13 ARM64, dentro de un contenedor, con sway y dibujando por software. Faltan por probar x86_64, una GPU real, X11, GNOME, KDE, NixOS y antOS.
+- Solo se ha probado en ARM64, dentro de contenedores de Debian 13 y de Nix, con sway y dibujando por software. Faltan por probar x86_64 (el paquete Nix se evalúa, pero no se ha compilado), una GPU real, X11, GNOME, KDE y un NixOS o antOS arrancado.
 - No se han probado métodos de entrada como IBus o Fcitx, ni emoji y caracteres chinos o japoneses en pantalla: el contenedor no tiene esas fuentes.
 - Los cambios hechos por otros programas en subcarpetas pueden tardar unos 3 segundos en aparecer en el panel, y solo se consultan con la ventana activa.
 - La app de macOS sigue usando el motor en Swift. Hasta que se unifiquen, cada corrección del motor hay que hacerla en los dos.

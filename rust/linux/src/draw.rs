@@ -33,12 +33,34 @@ pub struct FontSet {
     strike_y: i32,
     cache: RefCell<HashMap<(u32, u8, bool), Option<Rc<Shaped>>>>,
 }
+/// Si todas las letras miden lo mismo con esa descripción.
+fn is_fixed(ctx: &pango::Context, d: &pango::FontDescription) -> bool {
+    let width = |s: &str| {
+        let l = pango::Layout::new(ctx);
+        l.set_font_description(Some(d));
+        l.set_text(s);
+        l.size().0
+    };
+    (width("iiiiiiiiii") - width("MMMMMMMMMM")).abs() <= pango::SCALE
+}
+/// Una fuente monoespaciada instalada, para sistemas donde «Monospace» no lleva a ninguna.
+fn installed_fixed(ctx: &pango::Context) -> Option<String> {
+    const KNOWN: [&str; 6] = ["JetBrains Mono", "DejaVu Sans Mono", "Noto Sans Mono", "Liberation Mono", "Adwaita Mono", "Cascadia Mono"];
+    let mut names: Vec<String> = ctx.list_families().iter().filter(|f| f.is_monospace()).map(|f| f.name().to_string()).collect();
+    names.sort_by_key(|n| (KNOWN.iter().position(|k| k == n).unwrap_or(KNOWN.len()), n.clone()));
+    names.into_iter().next()
+}
 impl FontSet {
     pub fn new(ctx: pango::Context, family: &str, points: f64, scale: f64, adjust: f64) -> Self {
         ctx.set_round_glyph_positions(false);
         let mut d = pango::FontDescription::new();
         d.set_family(&if family.eq_ignore_ascii_case("monospace") { family.to_string() } else { format!("{family},Monospace") });
         d.set_size((points * pango::SCALE as f64).round() as i32);
+        if !is_fixed(&ctx, &d) {
+            if let Some(f) = installed_fixed(&ctx) {
+                d.set_family(&f)
+            }
+        }
         let style = |bold, italic| {
             let mut d = d.clone();
             d.set_weight(if bold { pango::Weight::Bold } else { pango::Weight::Normal });
@@ -62,6 +84,9 @@ impl FontSet {
             ctx, scale, cw: ((advance * scale).round() as i32).max(1), ch, ascent: base / scale, line,
             underline_y: under.max(base as i32 + 1).min(ch - line), strike_y: strike, cache: RefCell::default(),
         }
+    }
+    pub fn is_fixed(&self) -> bool {
+        is_fixed(&self.ctx, &self.styles[0])
     }
     pub fn cell(&self) -> (f64, f64) {
         (self.cw as f64 / self.scale, self.ch as f64 / self.scale)

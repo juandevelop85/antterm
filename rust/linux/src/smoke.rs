@@ -20,6 +20,10 @@ struct Test {
 impl Test {
     fn check(&self, name: &str, ok: bool) {
         println!("{} {name}", if ok { "✓" } else { "✗" });
+        if !ok {
+            let p = &self.tab().panel;
+            println!("  panel: libre={} operación={:?} aviso={:?}", p.is_idle(), p.snapshot().operation.map(|o| o.verb()), p.notice())
+        }
         let c = if ok { &self.ok } else { &self.bad };
         c.set(c.get() + 1)
     }
@@ -65,6 +69,7 @@ pub fn start(app: Rc<App>, dir: String) {
         terminal(&t).await;
         git(&t).await;
         println!("{} correctas, {} con fallo", t.ok.get(), t.bad.get());
+        let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("antterm-prueba-{}", std::process::id())));
         std::process::exit((t.bad.get() > 0) as i32)
     });
 }
@@ -78,6 +83,7 @@ async fn terminal(t: &Test) {
     let (c, r) = v.grid();
     v.send_text("stty size; echo A=$((6*7)) ñandú\r");
     t.shows("el PTY tiene el tamaño de la ventana", &format!("{r} {c}")).await;
+    t.check("la letra es monoespaciada", v.font_is_fixed());
     t.shows("ejecuta y muestra UTF-8", "A=42 ñandú").await;
 
     v.send_text("clear; printf '\\033[1;31mrojo\\033[0m \\033[3;32mcursiva\\033[0m \\033[4:3;58;5;208mondulado\\033[0m \\033[9mtachado\\033[0m \\033[7minverso\\033[0m\\n'; for i in 0 1 2 3 4 5 6 7; do printf \"\\033[4${i}m   \\033[10${i}m   \"; done; printf '\\033[0m\\n┌─┬─┐ ╔═╦═╗ ╭───╮ ▁▂▃▄▅▆▇█ ░▒▓ ⣿⡇ ┃┏┓\\n│a│b│ ║a║b║ │ ñ │ ┄┄┅┅ ╱╲╳\\n└─┴─┘ ╚═╩═╝ ╰───╯\\n'; echo fin\r");
@@ -85,7 +91,7 @@ async fn terminal(t: &Test) {
     t.shot("1-colores").await;
 
     let start = Instant::now();
-    v.send_text("clear; seq 1 400000; echo hecho\r");
+    v.send_text("clear; seq 1 400000; echo he''cho\r");
     t.shows("salida masiva", "hecho").await;
     println!("  400.000 líneas en {:.2} s", start.elapsed().as_secs_f64());
 
@@ -176,7 +182,8 @@ async fn terminal(t: &Test) {
 }
 
 async fn git(t: &Test) {
-    let base = format!("{}/git", t.dir);
+    // Fuera de la carpeta de salida, que puede ser compartida con otro sistema y lenta.
+    let base = std::env::temp_dir().join(format!("antterm-prueba-{}", std::process::id())).to_string_lossy().into_owned();
     sh(&format!(
         "rm -rf '{base}'; mkdir -p '{base}/app' '{base}/bin'; cd '{base}/app'
 export GIT_CONFIG_GLOBAL=/dev/null GIT_AUTHOR_NAME='Ana Ñ' GIT_AUTHOR_EMAIL=a@example.com GIT_COMMITTER_NAME=Ana GIT_COMMITTER_EMAIL=a@example.com
