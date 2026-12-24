@@ -544,6 +544,29 @@ fn zoom_conserva_la_linea() {
         }
     }
 }
+/// Cerca del final, el zoom no puede alejar la vista de él: con tarjetas, lo que hay debajo no crece igual que las filas.
+#[test]
+fn zoom_cerca_del_final() {
+    let sizes = [Metrics { cell: 34, header: 50, gap: 30 }, Metrics { cell: 5, header: 5, gap: 0 }, Metrics { cell: 11, header: 14, gap: 6 }];
+    for on in [true, false] {
+        for output in [commands(20), format!("{}x\r\n<C:x>{}", commands(9), lines(30))] {
+            for m in sizes {
+                for d in 0..40 {
+                    let mut t = with(term(20, 6, &output));
+                    t.set_cards_visible(on);
+                    t.scroll_px(60);
+                    t.keep_view();
+                    t.scroll_px(d - 60);
+                    let top = t.view_top();
+                    t.set_metrics(M);
+                    assert_eq!(t.at_bottom(), d == 0, "sin cambios no se mueve: {d}");
+                    t.set_metrics(m);
+                    if d < 10 { assert!(t.at_bottom(), "{on} {d} {m:?}") } else { assert_eq!(t.view_top(), top, "{on} {d} {m:?}") }
+                }
+            }
+        }
+    }
+}
 #[test]
 fn cabecera_de_tarjeta_cortada_arriba() {
     let mut t = with(term(20, 4, &format!("{}x\r\n<C:x>{}", commands(3), lines(9))));

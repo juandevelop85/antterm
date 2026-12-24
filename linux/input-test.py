@@ -6,6 +6,12 @@ os.makedirs(out, exist_ok=True)
 os.chdir(os.environ["HOME"])
 W = os.environ["HOME"]
 open(".bash_profile", "w").write("PS1='$ '; echo si > listo\n")
+# Primero, la vista clásica; las tarjetas tienen su parte al final.
+os.makedirs(".config/antterm"); open(".config/antterm/config", "w").write("command-cards = false\n")
+# Un navegador de mentira: apunta la dirección que le piden abrir.
+os.makedirs(".local/share/applications"); open("navegador", "w").write(f'#!/bin/sh\necho "$1" > {W}/abierto\n'); os.chmod("navegador", 0o755)
+open(".local/share/applications/prueba.desktop", "w").write(f"[Desktop Entry]\nType=Application\nName=Prueba\nExec={W}/navegador %u\nMimeType=x-scheme-handler/https;\n")
+open(".local/share/applications/mimeapps.list", "w").write("[Default Applications]\nx-scheme-handler/https=prueba.desktop\n")
 bad = 0
 
 def key(*a): sp.run(["wtype", *a], check=True); time.sleep(0.12)
@@ -37,9 +43,9 @@ class Pointer:
     def send(self, obj, op, body): self.s.sendall(struct.pack("=II", obj, (len(body) + 8) << 16 | op) + body)
     def now(self): return int(time.time() * 1000) & 0xFFFFFFFF
     def frame(self, gap=0.04): self.send(5, 4, b""); time.sleep(gap)
-    def set(self, x, y): self.at = (x, y); self.send(5, 1, struct.pack("=IIIII", self.now(), x, y, 1280, 800)); self.frame()
+    def set(self, x, y, gap=0.04): self.at = (x, y); self.send(5, 1, struct.pack("=IIIII", self.now(), x, y, 1280, 800)); self.frame(gap)
     def move(self, dx, dy): self.set(self.at[0] + dx, self.at[1] + dy)
-    def button(self, b, down): self.send(5, 2, struct.pack("=III", self.now(), {"button1": 272, "button3": 273, "button2": 274}[b], down)); self.frame()
+    def button(self, b, down, gap=0.04): self.send(5, 2, struct.pack("=III", self.now(), {"button1": 272, "button3": 273, "button2": 274}[b], down)); self.frame(gap)
     def press(self, b): self.button(b, 1)
     def release(self, b): self.button(b, 0)
     def wheel(self, n): self.send(5, 5, struct.pack("=I", 0)); self.send(5, 7, struct.pack("=IIii", self.now(), 0, n * 15 * 256, n)); self.frame()
@@ -49,8 +55,9 @@ class Pointer:
         if end: self.lift()
     def slow(self, *steps):
         """Con los dedos quietos antes de levantarlos: sin inercia."""
-        self.touch(*steps, end=False); time.sleep(0.3); self.lift()
-    def lift(self): self.send(5, 5, struct.pack("=I", 1)); self.send(5, 6, struct.pack("=II", self.now(), 0)); self.frame()
+        self.rest(*steps); self.lift()
+    def rest(self, *steps): self.touch(*steps, end=False); time.sleep(0.3)
+    def lift(self, gap=0.04): self.send(5, 5, struct.pack("=I", 1)); self.send(5, 6, struct.pack("=II", self.now(), 0)); self.frame(gap)
 def cursor(what, *a): getattr(pointer, what)(*a)
 def click(x, y, n=1, b="button1"):
     cursor("set", x, y)
@@ -74,7 +81,7 @@ def moved(a, b, n):
     """Si `b` es `a` corrido `n` píxeles hacia abajo, sin contar los bordes de la rejilla."""
     return same(a[25:680], b[25 + n:680 + n]) and not same(a[25:680], b[25:680])
 def read(f):
-    try: return open(os.path.join(W, f)).read().strip()
+    try: return open(os.path.join(W, f)).read().strip().strip("\x1b")
     except OSError: return ""
 def check(name, f):
     global bad
@@ -84,15 +91,18 @@ def check(name, f):
 
 # Un teclado siempre conectado: al aparecer uno nuevo se perdería la primera tecla de cada orden.
 keyboard = sp.Popen(["wtype", "-s", "600000"]); pointer = Pointer(); pointer.set(600, 700); time.sleep(0.3)
-app = sp.Popen([binary, "-d", W], stderr=open(W + "/app.log", "w"))
-
-end = time.time() + 20  # el shell avisa cuando arranca; antes se perderían las teclas
-while read("listo") != "si" and time.time() < end: time.sleep(0.05)
-time.sleep(1)
-# sway no da el foco a un teclado virtual hasta que pulsa algo, y esas primeras teclas se pierden:
-# se repite una orden hasta que llega. Desde ahí, cualquier tecla perdida cuenta como fallo.
-end = time.time() + 15
-while read("arranque") != "si" and time.time() < end: combo("ctrl", "u"); enter("echo si > arranque"); time.sleep(0.3)
+def launch():
+    for f in ("listo", "arranque"): open(f, "w").close()
+    app = sp.Popen([binary, "-d", W], stderr=open(W + "/app.log", "a"))
+    end = time.time() + 20  # el shell avisa cuando arranca; antes se perderían las teclas
+    while read("listo") != "si" and time.time() < end: time.sleep(0.05)
+    time.sleep(1)
+    # sway no da el foco a un teclado virtual hasta que pulsa algo, y esas primeras teclas se pierden:
+    # se repite una orden hasta que llega. Desde ahí, cualquier tecla perdida cuenta como fallo.
+    end = time.time() + 15
+    while read("arranque") != "si" and time.time() < end: combo("ctrl", "u"); enter("echo si > arranque"); time.sleep(0.3)
+    return app
+app = launch()
 enter("echo 'ñandú €' > texto"); check("teclea texto con acentos", lambda: read("texto") == "ñandú €")
 enter("tty > t1"); check("shell en un PTY", lambda: read("t1").startswith("/dev/pts/"))
 enter("sleep 50; echo st=$? > st"); time.sleep(0.4); combo("ctrl", "c")
@@ -144,16 +154,17 @@ pointer.slow(*[-17] * 12); time.sleep(0.4); a = text(); check("llega más salida
 pointer.slow(17, 17, 17); time.sleep(0.4); b = text(); check("bajar por la salida nueva avanza lo justo", lambda: moved(b, a, 51) and not at_end())
 key("-k", "dead_acute"); check("empezar a componer vuelve al final", at_end); say("a"); combo("ctrl", "u")
 enter("clear; seq 1000 1299"); time.sleep(0.6)
-pointer.slow(-5); cursor("press", "button1"); time.sleep(0.6); check("no vuelve con el botón pulsado", lambda: not at_end())
+# Levantar los dedos y pulsar van seguidos, sin esperas: si pasan 0,2 s entre una cosa y otra, la vista ya ha vuelto.
+pointer.rest(-5); pointer.lift(0); pointer.press("button1"); time.sleep(0.6); check("no vuelve con el botón pulsado", lambda: not at_end())
 cursor("release", "button1"); check("al soltar, sí", at_end)
 # El borde entre dos filas está en y = 393; tras el roce, 5 píxeles más abajo.
-pointer.slow(-5); cursor("set", 20, 395); cursor("press", "button1"); cursor("release", "button1"); cursor("press", "button1"); pointer.send(5, 2, struct.pack("=III", pointer.now(), 272, 0)); pointer.send(5, 4, b"")
+pointer.rest(-5); pointer.lift(0); pointer.set(20, 395, 0); pointer.press("button1"); pointer.release("button1"); pointer.press("button1"); pointer.button("button1", 0, 0)
 wait = end_after(); check(f"tras un doble clic vuelve al final, pero espera por si viene otro ({wait:.2f} s)", lambda: 0.38 < wait < 2); cursor("set", 600, 700)
 say("echo "); click(600, 700, 1, "button2"); enter(" > fila"); check("selecciona la fila que se veía", lambda: read("fila") == "1277")
 enter("clear; seq 1000 1299"); time.sleep(0.6)
 # Un ratón que manda píxeles y no avisa de que termina.
 pointer.touch(-5, end=False, source=2); wait = end_after(); check(f"sin aviso de fin, el roce vuelve tras una espera ({wait:.2f} s)", lambda: 0.1 < wait < 2)
-for _ in range(8): pointer.touch(-5, end=False, source=2); time.sleep(0.08)
+for _ in range(8): pointer.touch(-5, end=False, source=2); time.sleep(0.02)
 time.sleep(0.5); check("y se puede subir despacio", lambda: not at_end())
 pointer.touch(*[40] * 8); time.sleep(0.3); check("de vuelta al final", at_end)
 for n in (1, 2):
@@ -180,6 +191,46 @@ check("Ctrl+Intro crea el commit", lambda: log() == "Desde el panel ñ"); shot("
 key("-k", "Escape"); enter("echo x > vuelta"); check("Escape vuelve al terminal", lambda: read("r/vuelta") == "x")
 enter("sleep 60"); time.sleep(0.4); combo("ctrl+shift", "q"); shot("g-cerrar"); check("cerrar con un proceso pide confirmación", lambda: app.poll() is None)
 key("-k", "Return"); check("y al confirmar termina", lambda: app.poll() == 0)
+if app.poll() is None: app.kill()
+
+# Tarjetas: la configuración de serie. Cabecera de 23 píxeles, filas de 17 y separación de 10; la primera empieza en y = 53.
+os.remove(".config/antterm/config"); app = launch(); REPEAT = 1240
+def paste_to(f): say("printf %s '"); combo("ctrl+shift", "v"); enter("' > " + f)
+enter("clear"); time.sleep(0.3); enter("echo x >> veces"); check("ejecuta en una tarjeta", lambda: read("veces") == "x"); time.sleep(0.3)
+click(REPEAT, 65, 2); time.sleep(0.5); check("Repetir no ejecuta", lambda: read("veces") == "x")
+shot("i-repetir"); key("-k", "Return"); check("Repetir escribe el comando, una vez aunque sea un doble clic", lambda: read("veces") == "x\nx")
+enter("clear"); time.sleep(0.3); enter("echo uno dos"); time.sleep(0.3); enter("echo tres cuatro"); time.sleep(0.4)
+cursor("set", 47, 101); cursor("press", "button1"); cursor("move", 10, 30); cursor("set", 38, 168); cursor("release", "button1"); time.sleep(0.3)
+combo("ctrl+shift", "c"); shot("j-seleccion"); paste_to("sel"); check("arrastrar entre dos tarjetas copia sin cabeceras", lambda: read("sel") == "dos\necho tres cuatro\ntres")
+enter("clear"); time.sleep(0.3); enter("echo uno dos"); time.sleep(0.3); enter("(echo mal; exit 3)"); time.sleep(0.4)
+cursor("set", 600, 700); combo("ctrl+shift", "Up"); shot("k-seleccionada"); combo("ctrl+shift", "Up"); combo("ctrl+shift", "c"); paste_to("salida")
+check("Ctrl+Mayús+↑ y Ctrl+Mayús+C copian la salida", lambda: read("salida") == "uno dos")
+enter("clear"); time.sleep(0.3); enter("cat -v > esc"); time.sleep(0.4); combo("ctrl+shift", "Up")
+key("-k", "Escape"); say("a"); key("-k", "Escape"); say("b"); key("-k", "Return"); combo("ctrl", "d"); check("solo llega al programa el Escape que no quita la selección", lambda: read("esc") == "a^[b")
+enter("clear"); time.sleep(0.3); enter("echo menu"); time.sleep(0.4); click(100, 101, 1, "button3"); shot("l-menu")
+click(170, 195); time.sleep(0.4); paste_to("orden"); check("el menú de la tarjeta copia el comando", lambda: read("orden") == "echo menu")
+enter("clear"); time.sleep(0.3); enter("printf 'parte\\n\\e]133;L;k=%s\\a' \"$_ant_key\""); time.sleep(0.4)
+click(100, 85, 1, "button3"); time.sleep(0.3); cursor("set", 160, 205); cursor("set", 170, 208); time.sleep(1); shot("m-menu-incompleta")
+click(170, 208); key("-k", "Escape"); time.sleep(0.3); paste_to("nada"); check("sin la salida entera, el menú no la copia", lambda: read("nada") == "echo menu")
+enter("vim -u NONE -i NONE -n otra"); time.sleep(0.5); say("iHola"); key("-k", "Escape"); enter(":wq"); check("vim también con tarjetas", lambda: read("otra") == "Hola")
+enter("clear; seq 1000 1299"); time.sleep(0.6); cursor("set", 600, 700); pointer.touch(*[-20] * 12); time.sleep(1.5); check("el trackpad desplaza las tarjetas", lambda: not at_end()); shot("n-lejos")
+pointer.touch(*[40] * 16); time.sleep(0.3); check("y vuelve al final", at_end)
+# Lo de siempre, dentro de una tarjeta.
+pointer.wheel(-2); time.sleep(0.4); a = text(); pointer.wheel(-1); time.sleep(0.4); check("un paso de la rueda sube tres filas", lambda: moved(a, text(), 51))
+pointer.wheel(9); check("y la rueda vuelve al final", at_end)
+enter("clear"); time.sleep(0.3); enter("echo palabra-suelta otra"); time.sleep(0.4)
+click(40, 101, 2); time.sleep(0.4); say("echo "); click(500, 500, 1, "button2"); enter(" > medio2"); check("el botón central pega lo seleccionado en una tarjeta", lambda: read("medio2") == "palabra-suelta")
+say("echo "); key("-k", "dead_acute"); say("a"); enter(" > muerta"); check("tecla muerta", lambda: read("muerta") == "á")
+enter("clear"); time.sleep(0.3); enter("echo https://ejemplo.test/uno"); time.sleep(0.4)
+held = sp.Popen(["wtype", "-M", "ctrl", "-s", "900", "-m", "ctrl"]); time.sleep(0.4); click(60, 101); held.wait()
+check("Ctrl+clic abre un enlace de una tarjeta", lambda: read("abierto") == "https://ejemplo.test/uno")
+enter("clear"); time.sleep(0.3); enter("seq 5; printf '\\033[?1000h\\033[?1006h'; head -c 9 > raton2; printf '\\033[?1000l'"); time.sleep(0.4)
+click(26, 135); key("-k", "Return"); check("un programa recibe el ratón en la celda que se ve", lambda: read("raton2") == "[<0;3;4M"); combo("ctrl", "c")
+enter("clear"); time.sleep(0.3); enter("echo botones"); time.sleep(0.4); cursor("set", 300, 101); time.sleep(0.3)
+def hidden(): return len({r[i:i + 3] for r in grab(900, 57, 360, 14) for i in range(0, len(r), 3)}) == 1
+check("los botones se ven bajo el ratón", lambda: not hidden()); say("x"); check("escribir los oculta", hidden)
+cursor("move", 5, 0); check("mover el ratón los enseña otra vez", lambda: not hidden()); combo("ctrl", "u")
+combo("ctrl", "d"); check("salir del shell cierra la ventana", lambda: app.poll() == 0)
 if app.poll() is None: app.kill()
 keyboard.kill()
 print(open(W + "/app.log").read()[-1500:]); print("fallos:", bad); sys.exit(bad > 0)

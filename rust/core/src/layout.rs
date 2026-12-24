@@ -70,6 +70,13 @@ fn px(v: i64) -> i32 {
 impl Terminal {
     pub fn set_metrics(&mut self, m: Metrics) {
         let m = Metrics { cell: m.cell.max(1), header: m.header.max(0), gap: m.gap.max(0) };
+        if m == self.metrics {
+            return;
+        }
+        // A menos de una fila del final se sigue en él: lo que hay debajo no crece en la misma proporción que lo que se lee.
+        if self.near_bottom() {
+            self.scroll_to_bottom()
+        }
         let old = std::mem::replace(&mut self.metrics, m);
         let scale = |v: i64, old: i32, new: i32| v * new as i64 / old.max(1) as i64;
         if let Some(a) = &mut self.view {

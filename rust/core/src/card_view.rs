@@ -33,6 +33,8 @@ pub struct Header {
 const SEPARATOR: &str = " · ";
 /// Columnas libres entre la parte izquierda y la derecha.
 const GAP: usize = 2;
+/// Con menos columnas, de una rama recortada no queda nada que leer.
+const READABLE: usize = 6;
 /// Botones que caben en `cols` columnas. No depende de nada más: si algo cambia bajo el ratón, no se mueven ni desaparecen.
 /// Siempre queda sitio para el resultado más largo, «Interrumpido», y sobra para una carpeta si las etiquetas son largas.
 fn slots(cols: usize) -> &'static [(CardAction, &'static str)] {
@@ -79,6 +81,19 @@ impl Parts {
         let branch = c.branch.as_deref().map(clean).unwrap_or_default();
         Some(Parts { directory: clean(&short_directory(&c.directory)), branch, result, time: time.unwrap_or_default(), failed })
     }
+    /// Todo seguido, para los lectores de pantalla.
+    fn joined(self) -> String {
+        let parts: Vec<String> = [self.directory, self.branch, self.result, self.time].into_iter().filter(|s| !s.is_empty()).collect();
+        parts.join(SEPARATOR)
+    }
+}
+/// La primera línea con texto, hasta 200 letras.
+fn brief(s: &str) -> String {
+    const MAX: usize = 200;
+    let s = s.trim();
+    let line = s.lines().next().unwrap_or_default();
+    let end = line.char_indices().nth(MAX).map_or(line.len(), |c| c.0);
+    if end < s.len() { format!("{}…", &line[..end]) } else { s.into() }
 }
 /// La carpeta y la rama las eligen otros programas: sin controles ni cambios de dirección del texto.
 fn clean(s: &str) -> String {
@@ -142,19 +157,20 @@ fn faint() -> Cell {
 fn ellipsis() -> Cell {
     Cell { cp: '…' as u32, ..faint() }
 }
-/// Recorta por la izquierda; si puede, por una carpeta entera.
+/// Dónde empieza el nombre de una carpeta.
+fn name_start(v: &[Cell]) -> usize {
+    v.iter().rposition(|c| c.cp == '/' as u32).map_or(0, |i| i + 1)
+}
+/// Recorta una carpeta por la izquierda; si puede, por una entera. Si no cabe su nombre, la quita.
 fn cut_start(v: &mut Vec<Cell>, room: usize) {
     if v.len() <= room {
         return;
     }
-    if room < 2 {
+    let (first, name) = (v.len() + 1 - room, name_start(v));
+    if first > name {
         return v.clear();
     }
-    let first = v.len() + 1 - room;
-    let mut from = (first..v.len()).find(|i| v[*i].cp == '/' as u32).unwrap_or(first);
-    if v[from].has(SPACER) {
-        from += 1
-    }
+    let from = (first..name).find(|i| v[*i].cp == '/' as u32).unwrap_or(name);
     v.splice(..from, [ellipsis()]);
 }
 fn cut_end(v: &mut Vec<Cell>, room: usize) {
@@ -167,9 +183,9 @@ fn cut_end(v: &mut Vec<Cell>, room: usize) {
     v.truncate(room - v[room - 1].has(SPACER) as usize - 1);
     v.push(ellipsis())
 }
-/// Lo mínimo que ocupa una carpeta recortada sin perder su nombre: `…/tienda`.
+/// Lo que ocupa una carpeta recortada hasta su nombre: `…/tienda`.
 fn short_len(v: &[Cell]) -> usize {
-    v.iter().rposition(|c| c.cp == '/' as u32).map_or(v.len(), |i| v.len().min(v.len() - i + 1))
+    v.len().min(v.len() + 2 - name_start(v).max(1))
 }
 
 impl Terminal {
@@ -216,17 +232,20 @@ impl Terminal {
         right.append(&mut actions);
 
         let room = if right.is_empty() { self.cols } else { self.cols.saturating_sub(right.len() + GAP) };
+        let need = short_len(&directory);
         let mut joint = if directory.is_empty() || branch.is_empty() { 0 } else { separator };
-        if buttons && joint > 0 && room < name + joint + branch.len().min(6) {
-            // De la rama no quedaría nada que leer.
-            branch.clear();
+        if buttons && joint > 0 && room < need + joint + branch.len().min(READABLE) {
+            // Solo cabe una de las dos: la carpeta, si se puede leer.
+            if room + 1 < need { directory.clear() } else { branch.clear() }
             joint = 0
         }
-        cut_start(&mut directory, room.saturating_sub(joint + branch.len()).max(name.min(room)));
+        let kept = if buttons { need.min(room) } else { 0 };
+        cut_start(&mut directory, room.saturating_sub(joint + branch.len()).max(kept));
         if !directory.is_empty() && joint > 0 {
             push(&mut directory, SEPARATOR, faint())
         }
-        cut_end(&mut branch, room - directory.len());
+        let left = room - directory.len();
+        if buttons && left < branch.len().min(READABLE) { branch.clear() } else { cut_end(&mut branch, left) }
         let mut cells = directory;
         cells.append(&mut branch);
         cells.resize(self.cols - right.len(), Cell::default());
@@ -297,6 +316,13 @@ impl Terminal {
         let step = if d.as_secs() < 3600 { 1 } else { 60 };
         Some(Duration::from_secs((d.as_secs() / step + 1) * step) - d)
     }
+    /// Para lectores de pantalla: la cabecera de una tarjeta y el principio de su comando.
+    pub fn card_summary(&self, id: u32) -> Option<String> {
+        let c = self.card(id).filter(|_| self.cards_active())?;
+        let p = Parts::new(c, Instant::now())?;
+        let head = Parts { directory: brief(&p.directory), branch: brief(&p.branch), ..p }.joined();
+        Some([head, brief(known_command(c).unwrap_or_default())].join("\n").trim().into())
+    }
     /// Para lectores de pantalla: el texto de la pantalla con la cabecera de cada tarjeta delante del suyo.
     pub fn accessible_text(&self) -> String {
         if !self.cards_active() {
@@ -308,8 +334,7 @@ impl Terminal {
             if let Some(c) = self.card_at(y).filter(|c| current != Some(c.id)) {
                 current = Some(c.id);
                 if let Some(p) = Parts::new(c, now) {
-                    let parts: Vec<String> = [p.directory, p.branch, p.result, p.time].into_iter().filter(|s| !s.is_empty()).collect();
-                    out.push(parts.join(SEPARATOR))
+                    out.push(p.joined())
                 }
             }
             out.push(self.text_in(&Selection::new(GridPoint::new(y, 0), GridPoint::new(y, self.cols - 1))))

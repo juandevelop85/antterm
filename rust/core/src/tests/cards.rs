@@ -654,7 +654,7 @@ fn botones_de_la_cabecera() {
     assert_eq!(at(80), ("…/tienda-online".into(), format!("Error 3 · 12,4 s · {full}")));
     assert_eq!(at(70), ("…/tienda-online".into(), format!("Error 3 · {full}")));
     assert_eq!(at(60), ("…/tienda-online".into(), "Error 3 · Comando · Salida · Repetir".into()));
-    assert_eq!(at(43), ("…line".into(), "Error 3 · Comando · Salida · Repetir".into()));
+    assert_eq!(at(43), ("".into(), "Error 3 · Comando · Salida · Repetir".into()));
     assert_eq!(at(35).1, "Error 3 · Salida · Repetir");
     assert_eq!(at(25).1, "Error 3 · Repetir");
     assert_eq!(at(20).1, "Error 3 · 12,4 s");
@@ -711,11 +711,54 @@ fn cabecera_con_poco_ancho() {
     };
     assert_eq!(left(33), "~/proyectos/tienda · main");
     assert_eq!(left(24), "…/tienda · main");
-    assert_eq!((left(21), left(20)), ("…tienda · main".into(), "…ienda · main".into()));
+    assert_eq!((left(21), left(20)), ("…tienda · main".into(), "main".into()));
     let (t, id) = done(16, &dir, Some("una-rama-muy-larga"), 1, 12.4);
     assert_eq!(header_text(&t.card_header(id, false, Instant::now()).unwrap()), "Error 1 · 12,4 s");
     let (t, id) = done(20, &dir, Some("una-rama-muy-larga"), 0, 0.1);
     assert_eq!(header_text(&t.card_header(id, false, Instant::now()).unwrap()), "una-rama-muy…  0,1 s");
+}
+/// Un nombre de carpeta a medias no dice nada: o se lee entero o no está.
+#[test]
+fn carpeta_entera_o_ninguna() {
+    let name = "tienda-online-de-prueba";
+    for branch in [None, Some("main"), Some("feature/new_changes")] {
+        for cols in 1..130 {
+            for (buttons, status) in [(false, 0), (true, 0), (true, 3)] {
+                let (t, id) = done(cols, &format!("/a/{name}"), branch, status, 12.4);
+                let s = header_text(&t.card_header(id, buttons, Instant::now()).unwrap());
+                let whole = s.contains(name);
+                let left = s.trim_start().split([' ', '·']).next().unwrap_or("");
+                assert!(whole || !name.contains(left.trim_start_matches('…')) || left.is_empty(), "{cols} {buttons} {s}");
+                // Sin carpeta, la rama aprovecha el sitio y no queda un separador suelto.
+                assert!(!s.trim_start().starts_with('·'), "{cols} {buttons} {s}");
+                assert!(whole || !buttons || branch != Some("main") || cols < 60 || s.starts_with("main"), "{cols} {s}")
+            }
+        }
+    }
+}
+#[test]
+fn resumen_para_lectores() {
+    let dir = format!("{}/tienda", session::home());
+    let (mut t, id) = done(60, &dir, Some("main"), 1, 12.4);
+    assert_eq!(t.card_summary(id).as_deref(), Some("~/tienda · main · Error 1 · 12,4 s\nnpm test"));
+    assert_eq!(t.card_summary(last(&t).id), None);
+    t.set_cards_visible(false);
+    assert_eq!(t.card_summary(id), None)
+}
+/// Un lector de pantalla lo leería entero.
+#[test]
+fn resumen_corto() {
+    let summary = |command: &str, dir: &str, branch: &str| {
+        let (mut t, id) = done(60, dir, Some(branch), 0, 12.4);
+        t.cards.list.iter_mut().find(|c| c.id == id).unwrap().command = Some(command.into());
+        t.card_summary(id).unwrap()
+    };
+    let command = |s: &str| summary(s, "/a", "main").split_once('\n').unwrap().1.to_string();
+    assert_eq!(command("for i in 1\ndo echo\ndone"), "for i in 1…");
+    assert_eq!(command("\n  ls\n"), "ls");
+    assert_eq!(command(&"ñ".repeat(200)), "ñ".repeat(200));
+    assert_eq!(command(&"ñ".repeat(60_000)), "ñ".repeat(200) + "…");
+    assert!(summary("ls", &format!("/{}", "a".repeat(9000)), &"b".repeat(9000)).chars().count() < 500)
 }
 #[test]
 fn cabecera_siempre_del_mismo_ancho() {

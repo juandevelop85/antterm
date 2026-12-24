@@ -1,6 +1,6 @@
 //! Prueba automática: usa la interfaz real con procesos y repositorios reales, y guarda capturas.
 use crate::panel::PrState;
-use crate::view::{TerminalView, CLICKS, SETTLE};
+use crate::view::{tells_end, TerminalView, CLICKS, SETTLE};
 use crate::window::Tab;
 use crate::{ui, App};
 use antterm_core::git::pr;
@@ -11,15 +11,20 @@ use std::process::Command;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+mod cards;
+
 struct Test {
     app: Rc<App>,
     dir: String,
+    /// Delante del nombre de cada comprobación y detrás del de cada captura.
+    mode: Cell<&'static str>,
     ok: Cell<u32>,
     bad: Cell<u32>,
 }
 impl Test {
     fn check(&self, name: &str, ok: bool) {
-        println!("{} {name}", if ok { "✓" } else { "✗" });
+        let mode = Some(self.mode.get()).filter(|m| !m.is_empty()).map_or(String::new(), |m| format!("{m}: "));
+        println!("{} {mode}{name}", if ok { "✓" } else { "✗" });
         if !ok {
             let p = &self.tab().panel;
             println!("  panel: libre={} operación={:?} aviso={:?}", p.is_idle(), p.snapshot().operation.map(|o| o.verb()), p.notice())
@@ -50,7 +55,8 @@ impl Test {
         let (pw, ph) = (w.width() as f64, w.height() as f64);
         p.snapshot(&s, pw, ph);
         let texture = s.to_node().and_then(|n| Some(w.native()?.renderer()?.render_texture(n, Some(&graphene::Rect::new(0.0, 0.0, pw as f32, ph as f32)))));
-        let saved = texture.is_some_and(|t| t.save_to_png(format!("{}/{name}.png", self.dir)).is_ok());
+        let mode = Some(self.mode.get()).filter(|m| !m.is_empty()).map_or(String::new(), |m| format!("-{}", m.replace(' ', "-")));
+        let saved = texture.is_some_and(|t| t.save_to_png(format!("{}/{name}{mode}.png", self.dir)).is_ok());
         if !saved {
             self.check(&format!("captura {name}"), false)
         }
@@ -61,20 +67,35 @@ fn sh(script: &str) {
     assert!(r.status.success(), "{}", String::from_utf8_lossy(&r.stderr))
 }
 
+fn home() -> std::path::PathBuf {
+    std::env::temp_dir().join(format!("antterm-casa-{}", std::process::id()))
+}
+/// Antes de crear ningún hilo: la prueba no lee ni escribe en la carpeta personal ni en la caché del usuario.
+pub fn prepare() {
+    std::fs::create_dir_all(home()).unwrap();
+    for (name, dir) in [("HOME", home()), ("XDG_CACHE_HOME", home().join("cache"))] {
+        std::env::set_var(name, dir)
+    }
+    ["XDG_CONFIG_HOME", "ANTTERM_CONFIG"].iter().for_each(|name| std::env::remove_var(name))
+}
+
 pub fn start(app: Rc<App>, dir: String) {
     ui::AUTO_ANSWER.with_borrow_mut(|a| *a = Some("feature/prueba".into()));
-    let t = Rc::new(Test { app, dir, ok: Cell::new(0), bad: Cell::new(0) });
+    let t = Rc::new(Test { app, dir, mode: Cell::default(), ok: Cell::new(0), bad: Cell::new(0) });
     glib::spawn_future_local(async move {
         std::fs::create_dir_all(&t.dir).unwrap();
-        terminal(&t).await;
+        terminal(&t, false).await;
         git(&t).await;
+        cards::cards(&t).await;
         println!("{} correctas, {} con fallo", t.ok.get(), t.bad.get());
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("antterm-prueba-{}", std::process::id())));
+        let _ = std::fs::remove_dir_all(home());
         std::process::exit((t.bad.get() > 0) as i32)
     });
 }
 
-async fn terminal(t: &Test) {
+/// `cards`: con la vista de tarjetas, que es la de serie. Lo que no depende de la forma de la vista debe salir igual.
+async fn terminal(t: &Test, cards: bool) {
     let v = t.view();
     t.until("la ventana se dibuja", || v.width() > 200 && v.is_mapped()).await;
     t.until("el shell está listo", || v.session().with(|t| t.cursor_x() > 0)).await;
@@ -107,8 +128,8 @@ async fn terminal(t: &Test) {
     t.check("y enseña el resultado", v.session().with(|t| (0..t.rows()).any(|y| t.line(t.view_top() + y).is_some_and(|l| l.text() == "399999"))));
     t.shot("2-busqueda").await;
     v.end_search();
-    partial(t, &v).await;
-    follow(t, &v).await;
+    partial(t, &v, cards).await;
+    follow(t, &v, cards).await;
 
     v.session().with(|t| {
         t.clear_all();
@@ -206,7 +227,7 @@ async fn pause(d: Duration) {
 fn pixels(v: &TerminalView) -> (Vec<u32>, usize) {
     let (s, snap) = (v.font().scale, gtk::Snapshot::new());
     snap.scale(s as f32, s as f32);
-    v.draw(&snap);
+    v.draw(&snap, (0.0, 0.0));
     let (w, h) = ((v.width() as f64 * s) as usize, (v.height() as f64 * s) as usize);
     let area = graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
     let texture = v.native().unwrap().renderer().unwrap().render_texture(snap.to_node().unwrap(), Some(&area));
@@ -236,9 +257,18 @@ fn fill(v: &TerminalView, n: usize) {
 }
 
 /// Filas a medias: dibujo, recorte, clics y filas guardadas.
-async fn partial(t: &Test, v: &TerminalView) {
+async fn partial(t: &Test, v: &TerminalView, cards: bool) {
     let ch = v.font().ch;
     let (rows, pad) = (v.grid().1, (v.config().padding_y * v.font().scale).round() as usize);
+    // Con tarjetas, los márgenes de los lados llevan el marco y la marca de posición: ahí no se mira.
+    let pixels = |v: &TerminalView| {
+        let (p, w) = pixels(v);
+        if !cards {
+            return (p, w);
+        }
+        let (from, n) = ((v.config().padding_x * v.font().scale).round() as usize, v.grid().0 * v.font().cw as usize);
+        (p.chunks(w).flat_map(|r| r[from..from + n].iter().copied()).collect(), n)
+    };
     v.session().with(|t| t.clear_all());
     fill(v, 300);
     v.session().with(|t| {
@@ -323,6 +353,10 @@ async fn partial(t: &Test, v: &TerminalView) {
     })
 }
 
+/// Píxeles por encima de la vista.
+fn above(v: &TerminalView) -> i64 {
+    v.session().with(|t| t.layout().scroll.map_or(0, |s| s.0))
+}
 /// Píxeles que faltan para el final.
 fn left(v: &TerminalView) -> i64 {
     let area = v.grid().1 as i64 * v.font().ch as i64;
@@ -356,7 +390,7 @@ async fn glides(t: &Test, v: &TerminalView) {
     let whole = (800.0 / 4.0 * scale) as i64;
     t.check(&format!("la inercia recorre lo mismo con pocos fotogramas: {far:?} de {whole}"), far.iter().all(|f| (whole - 5..=whole + 1).contains(f)));
 
-    // Parada en la última fila, no puede dejar la vista a unos píxeles del final.
+    // Parada en la última fila, no puede dejar la vista a unos píxeles del final. El zoom la lleva a él al momento.
     let ways: [(&str, &dyn Fn()); 5] = [
         ("un botón que no selecciona", &|| {
             v.mouse_down(9, (60.0, 160.0), NONE);
@@ -387,7 +421,7 @@ async fn glides(t: &Test, v: &TerminalView) {
         stop();
         let stopped = left(v);
         pause(settled).await;
-        t.check(&format!("si {name} corta la inercia en la última fila, vuelve al final"), before > 0 && before < ch && stopped > 0 && end(v));
+        t.check(&format!("si {name} corta la inercia en la última fila, vuelve al final"), before > 0 && before < ch && (stopped > 0 || name == "el zoom") && end(v));
         v.end_search();
         t.app.perform("reset_font_size")
     }
@@ -423,7 +457,7 @@ async fn glides(t: &Test, v: &TerminalView) {
     })
 }
 /// Cuándo vuelve la vista al final y cuándo no.
-async fn follow(t: &Test, v: &TerminalView) {
+async fn follow(t: &Test, v: &TerminalView, cards: bool) {
     let ch = v.font().ch;
     let settled = SETTLE + Duration::from_millis(150);
     touch(v, 5);
@@ -444,15 +478,17 @@ async fn follow(t: &Test, v: &TerminalView) {
     touch(v, 2 * ch + 5);
     v.follow_soon(SETTLE);
     fill(v, 200);
-    let at = top(v);
+    let (at, high) = (top(v), above(v));
     pause(settled).await;
     t.check("quien se aleja más de una fila se queda", top(v) == at);
     touch(v, -4 * ch);
     v.follow_soon(SETTLE);
     pause(settled).await;
-    t.check("bajar por la salida nueva no salta nada", top(v) == (at.0 + 4, at.1));
+    // Con tarjetas, por el camino puede haber una cabecera: se cuentan píxeles en vez de líneas.
+    let down = |n: i64| if cards { above(v) == high + n * ch as i64 } else { top(v) == (at.0 + n as usize, at.1) };
+    t.check("bajar por la salida nueva no salta nada", down(4));
     v.scroll(1.0, gdk::ScrollUnit::Wheel, NONE);
-    t.check("la rueda por pasos baja tres filas", top(v) == (at.0 + 7, at.1));
+    t.check("la rueda por pasos baja tres filas", down(7));
 
     v.glide(-1500.0);
     let at = top(v);
@@ -464,6 +500,8 @@ async fn follow(t: &Test, v: &TerminalView) {
     t.check("y un clic la detiene", top(v) == at);
     pause(CLICKS + Duration::from_millis(150)).await;
     t.check("lejos del final se queda donde la paró el clic", top(v) == at);
+    use gdk::InputSource::*;
+    t.check("solo un trackpad avisa de que se levantan los dedos", [None, Some(Mouse), Some(Pen), Some(Trackpoint), Some(Touchscreen)].iter().all(|s| !tells_end(*s)) && tells_end(Some(Touchpad)));
     glides(t, v).await;
     v.glide(60_000.0);
     t.until("la inercia que llega al final se queda en él", || end(v)).await;

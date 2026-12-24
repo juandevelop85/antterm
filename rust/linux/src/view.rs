@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+mod cards;
+
 pub enum ViewEvent {
     Action(String),
     Changed,
@@ -63,6 +65,7 @@ struct Row {
 /// Lo que enseña el último fotograma.
 struct Shown {
     view: Layout,
+    cards: Vec<cards::Spot>,
     /// Alto de la rejilla en píxeles físicos.
     area: i32,
 }
@@ -125,6 +128,7 @@ pub struct ViewImp {
     settle: RefCell<Option<glib::SourceId>>,
     glide: RefCell<Option<gtk::TickCallbackId>>,
     hover: Cell<u16>,
+    cards: cards::Cards,
     // Búsqueda
     overlay: glib::WeakRef<gtk::Overlay>,
     search: RefCell<Option<SearchBar>>,
@@ -162,7 +166,7 @@ impl WidgetImpl for ViewImp {
         }
     }
     fn snapshot(&self, snap: &gtk::Snapshot) {
-        self.obj().draw(snap)
+        self.obj().draw(snap, self.obj().pixel_shift())
     }
 }
 
@@ -228,12 +232,13 @@ impl TerminalView {
         let command = command.or_else(|| config.command.as_ref().map(|c| vec!["/bin/sh".into(), "-c".into(), format!("exec {c}")]));
         let o = SessionOptions {
             command, directory: directory.or_else(|| config.working_directory.clone()), cols: config.window_cols, rows: config.window_rows,
-            scrollback: config.scrollback_lines, ..Default::default()
+            scrollback: config.scrollback_lines, cards: config.command_cards, ..Default::default()
         };
-        let (colors, shape, blink) = (theme.colors.clone(), config.cursor_style, config.cursor_blink);
+        let (colors, shape, blink, cards) = (theme.colors.clone(), config.cursor_style, config.cursor_blink, config.command_cards);
         let session = Session::start(o, Handler { id: i.id.get(), queued: i.queued.clone() }, move |t| {
             t.set_base_colors(colors);
-            t.set_default_cursor(shape, blink)
+            t.set_default_cursor(shape, blink);
+            t.set_cards_visible(cards)
         })?;
         let _ = i.session.set(session);
         i.theme.replace(Some(theme));
@@ -288,6 +293,11 @@ impl TerminalView {
         }
         self.stop_glide();
         self.stop_settle();
+        self.stop_tick();
+        // Entre los dos se retienen, y con la vista, todo su historial.
+        if let Some(im) = i.im.get() {
+            im.set_client_widget(gtk::Widget::NONE)
+        }
         VIEWS.with_borrow_mut(|m| m.remove(&i.id.get()));
         if let Some(s) = i.session.get() {
             if !i.exited.get() {
@@ -310,10 +320,10 @@ impl TerminalView {
     fn update_font(&self) {
         let (i, c) = (self.imp(), self.config());
         let f = FontSet::new(self.create_pango_context(), &c.font_family, i.font_size.get(), self.device_scale(), c.cell_height_adjust);
-        let px = |v: f64| (v * f.scale).round() as i32;
-        self.session().with(|t| t.set_metrics(Metrics { cell: f.ch, header: f.ch + px(6.0), gap: px(8.0) }));
+        self.session().with(|t| t.set_metrics(cards::metrics(&f)));
         i.font.replace(Some(Rc::new(f)));
         i.rows.borrow_mut().clear();
+        self.forget_headers();
         i.shown.replace(None);
     }
     /// Márgenes en píxeles físicos.
@@ -356,8 +366,12 @@ impl TerminalView {
         let theme = c.theme(ui::is_dark());
         self.session().with(|t| {
             t.set_base_colors(theme.colors.clone());
-            t.set_default_cursor(c.cursor_style, c.cursor_blink)
+            t.set_default_cursor(c.cursor_style, c.cursor_blink);
+            t.set_cards_visible(c.command_cards)
         });
+        if !c.command_cards {
+            self.forget_description()
+        }
         i.theme.replace(Some(theme));
         i.config.replace(c);
         self.update_font();
@@ -379,7 +393,17 @@ impl TerminalView {
 
     // --- Dibujo
 
-    pub fn draw(&self, snap: &gtk::Snapshot) {
+    /// Lo que hay que correr un dibujo, menos de un píxel físico, para que empiece en uno: con escalas fraccionarias, el panel
+    /// puede empezar entre dos y una línea fina saldría borrosa.
+    fn pixel_shift(&self) -> (f64, f64) {
+        let Some(n) = self.native() else { return (0.0, 0.0) };
+        let Some(p) = self.compute_point(&n, &graphene::Point::zero()) else { return (0.0, 0.0) };
+        let (s, (x, y)) = (self.font().scale, n.surface_transform());
+        let shift = |v: f64| ((v * s).round() - v * s) / s;
+        (shift(p.x() as f64 + x), shift(p.y() as f64 + y))
+    }
+    /// `shift`: lo que se corren los marcos de las tarjetas.
+    pub fn draw(&self, snap: &gtk::Snapshot, shift: (f64, f64)) {
         let i = self.imp();
         if (self.device_scale() - self.font().scale).abs() > 0.001 {
             let v = self.clone();
@@ -390,7 +414,7 @@ impl TerminalView {
         let focused = self.is_active();
         let (mut rows, mut style, mut shown) = (i.rows.borrow_mut(), i.style.borrow_mut(), i.shown.borrow_mut());
         let preedit = i.preedit.borrow().clone();
-        let mut hold = false;
+        let (mut hold, mut tick, mut done) = (false, None, None);
         // Con el cerrojo solo se calcula la disposición y se copian las filas que cambiaron.
         self.session().with(|t| {
             // Salida sincronizada (modo 2026): se mantiene el fotograma anterior, como máximo un segundo.
@@ -398,6 +422,7 @@ impl TerminalView {
                 hold = true;
                 return;
             }
+            self.update_cards(t);
             let c = t.colors();
             let (fg, bg) = if t.modes().reverse_video { (c.background, c.foreground) } else { (c.foreground, c.background) };
             let new = Style {
@@ -406,7 +431,8 @@ impl TerminalView {
             };
             if style.as_ref() != Some(&new) {
                 *style = Some(new);
-                rows.clear()
+                rows.clear();
+                self.forget_headers()
             }
             let (view, screen) = (t.layout(), t.first_abs() + t.scrollback_count());
             let hit = i.matches.borrow().get(i.match_index.get()).map(|m| Selection::new(m.start, m.end));
@@ -438,13 +464,18 @@ impl TerminalView {
             }
             // Si se está leyendo el historial, donde quedará el cursor al volver abajo.
             i.im_area.set(Some(view.cursor.unwrap_or_else(|| t.cursor_at_end())));
-            *shown = Some(Shown { view, area: t.rows() as i32 * font.ch })
+            let now = Instant::now();
+            let cards = self.card_spots(t, &view, style.as_ref().unwrap(), now);
+            (tick, done) = (t.next_tick(now), self.last_done(t));
+            *shown = Some(Shown { view, cards, area: t.rows() as i32 * font.ch })
         });
         if hold {
             let v = self.downgrade();
             glib::timeout_add_local_once(Duration::from_millis(20), move || v.upgrade().iter().for_each(|v| v.queue_draw()));
+        } else {
+            self.after_draw(tick, done)
         }
-        let (Some(style), Some(Shown { view, area })) = (style.as_ref(), shown.as_ref()) else { return };
+        let (Some(style), Some(Shown { view, cards, area })) = (style.as_ref(), shown.as_ref()) else { return };
         let (w, h) = (self.width() as f64, self.height() as f64);
         let (cw, ch) = font.cell();
         let cols = i.grid.get().0;
@@ -456,8 +487,13 @@ impl TerminalView {
         }
         snap.push_clip(&rect(0.0, 0.0, w, h));
         snap.append_color(&rgba(style.bg, config.background_opacity as f32), &rect(0.0, 0.0, w, h));
-        // Solo se recorta el borde que corta una fila: en los demás, un glifo puede sobresalir un poco de su celda.
-        let (cut_top, cut_bottom) = (view.rows.first().is_some_and(|r| r.y < 0), view.rows.last().is_some_and(|r| r.y + font.ch > *area));
+        snap.save();
+        snap.translate(&graphene::Point::new(shift.0 as f32, shift.1 as f32));
+        self.draw_frames(snap, cards, *area);
+        snap.restore();
+        // Solo se recorta el borde que corta una fila o una cabecera: en los demás, un glifo puede sobresalir un poco de su celda.
+        let texts = || view.rows.iter().map(|r| r.y).chain(cards.iter().filter_map(|c| c.text));
+        let (cut_top, cut_bottom) = (texts().any(|y| y < 0), texts().any(|y| y + font.ch > *area));
         let (top, bottom) = (if cut_top { py } else { 0.0 }, if cut_bottom { py + unit(*area) } else { h });
         if cut_top || cut_bottom {
             snap.push_clip(&rect(0.0, top, w, bottom - top))
@@ -467,13 +503,9 @@ impl TerminalView {
             if std::mem::take(&mut r.dirty) {
                 r.node = draw::row(&font, &r.key, style)
             }
-            if let Some(n) = &r.node {
-                snap.save();
-                snap.translate(&graphene::Point::new(px as f32, (py + unit(spot.y)) as f32));
-                snap.append_node(n);
-                snap.restore()
-            }
+            cards::append(snap, &r.node, px, py + unit(spot.y))
         }
+        self.draw_headers(snap, cards, style);
         if cut_top || cut_bottom {
             snap.pop()
         }
@@ -497,7 +529,7 @@ impl TerminalView {
             let (visible, area) = (*area as f64, unit(*area));
             let len = (area * visible / total as f64).max(ch);
             let y = py + (area - len) * above as f64 / (total as f64 - visible).max(1.0);
-            snap.append_color(&rgba(style.fg, 0.45), &rect(w - 7.0, y, 5.0, len))
+            snap.append_color(&rgba(style.fg, 0.45), &rect(self.mark_x(cards, w), y, 5.0, len))
         }
         if i.siblings.get() && !self.is_focus() && i.search.borrow().is_none() {
             snap.append_color(&rgba(style.bg, (1.0 - config.unfocused_split_opacity) as f32), &rect(0.0, 0.0, w, h))
@@ -507,6 +539,7 @@ impl TerminalView {
 
     /// Olvida las filas dibujadas y dice cuántas había (prueba interna).
     pub fn forget_rows(&self) -> usize {
+        self.forget_headers();
         std::mem::take(&mut *self.imp().rows.borrow_mut()).len()
     }
 
@@ -541,7 +574,8 @@ impl TerminalView {
                 im.focus_in()
             } else {
                 im.focus_out();
-                i.pressed.borrow_mut().clear()
+                i.pressed.borrow_mut().clear();
+                i.cards.kept_key.set(None)
             }
         }
         if self.session().with(|t| t.modes().focus_events) {
@@ -622,6 +656,7 @@ impl TerminalView {
             let text: String = im.preedit_string().0.into();
             // Solo se ve al final, donde se escribe.
             if !text.is_empty() {
+                v.deselect();
                 v.session().with(|t| t.scroll_to_bottom())
             }
             v.imp().preedit.replace(text);
@@ -642,6 +677,9 @@ impl TerminalView {
         }));
         k.connect_key_released(glib::clone!(#[weak(rename_to = v)] self, move |c, key, code, state| {
             v.imp().pressed.borrow_mut().remove(&code);
+            if v.imp().cards.kept_key.get() == Some(code) {
+                return v.imp().cards.kept_key.set(None);
+            }
             let Some(e) = c.current_event().and_then(|e| e.downcast::<gdk::KeyEvent>().ok()) else { return };
             if e.is_modifier() || v.imp().exited.get() || v.session().with(|t| t.kitty_flags() & 2 == 0) {
                 return;
@@ -651,7 +689,7 @@ impl TerminalView {
             }
         }));
         k.connect_modifiers(glib::clone!(#[weak(rename_to = v)] self, #[upgrade_or] glib::Propagation::Proceed, move |_, s| {
-            v.update_hover(s);
+            v.pointer_stays(s);
             glib::Propagation::Proceed
         }));
         self.add_controller(k);
@@ -674,29 +712,33 @@ impl TerminalView {
         self.add_controller(d);
 
         let m = gtk::EventControllerMotion::new();
+        // Al abrir una ventana o cerrar un menú, el ratón puede estar ya encima.
+        m.connect_enter(glib::clone!(#[weak(rename_to = v)] self, move |c, x, y| v.pointer_moved(Some((x, y)), c.current_event_state())));
         m.connect_motion(glib::clone!(#[weak(rename_to = v)] self, move |c, x, y| {
             let s = c.current_event_state();
             v.imp().pointer.set((x, y));
-            v.update_hover(s);
+            v.pointer_moved(Some((x, y)), s);
             if v.imp().button.get().is_none() && v.imp().drag.get().is_none() && !s.contains(gdk::ModifierType::CONTROL_MASK) {
                 v.report(MouseKind::Motion, 3, (x, y), s);
             }
         }));
-        m.connect_leave(glib::clone!(#[weak(rename_to = v)] self, move |_| v.set_hover(0)));
+        m.connect_leave(glib::clone!(#[weak(rename_to = v)] self, move |c| v.pointer_moved(None, c.current_event_state())));
         self.add_controller(m);
 
         let s = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL | gtk::EventControllerScrollFlags::KINETIC);
         s.connect_scroll(glib::clone!(#[weak(rename_to = v)] self, #[upgrade_or] glib::Propagation::Proceed, move |c, _, dy| {
             v.scroll(dy, c.unit(), c.current_event_state());
-            // Solo un trackpad avisa de que se levantan los dedos.
-            if c.unit() == gdk::ScrollUnit::Surface && c.current_event_device().is_none_or(|d| d.source() != gdk::InputSource::Touchpad) {
+            if c.unit() == gdk::ScrollUnit::Surface && !tells_end(source(c)) {
                 v.follow_soon(SETTLE)
             }
             glib::Propagation::Stop
         }));
-        s.connect_scroll_begin(glib::clone!(#[weak(rename_to = v)] self, move |_| {
+        s.connect_scroll_begin(glib::clone!(#[weak(rename_to = v)] self, move |c| {
             v.stop_glide();
-            v.stop_settle() // con los dedos apoyados no vuelve: se mira al levantarlos
+            // Con los dedos apoyados no vuelve: se mira al levantarlos.
+            if tells_end(source(c)) {
+                v.stop_settle()
+            }
         }));
         s.connect_scroll_end(glib::clone!(#[weak(rename_to = v)] self, move |_| v.follow_soon(SETTLE)));
         s.connect_decelerate(glib::clone!(#[weak(rename_to = v)] self, move |_, _, speed| v.glide(speed)));
@@ -748,8 +790,21 @@ impl TerminalView {
             self.emit(ViewEvent::Action(a));
             return Stop;
         }
+        if i.cards.kept_key.get() == Some(code) {
+            return Stop;
+        }
         self.restart_blink();
+        self.hide_buttons();
         let had_preedit = !i.preedit.borrow().is_empty();
+        if let (Some((Key::Escape, _)), 0, false, Some(id)) = (translated, m, had_preedit, self.selected_card()) {
+            self.deselect();
+            self.queue_draw();
+            // La tarjeta puede haberse ido sin que se haya dibujado aún.
+            if self.session().with(|t| t.step_card(Some(id), 0).is_some()) {
+                i.cards.kept_key.set(Some(code));
+                return Stop;
+            }
+        }
         let mut typed = String::new();
         if had_preedit || m & (CTRL | ALT | CMD) == 0 {
             // El método de entrada resuelve teclas muertas y composición.
@@ -780,6 +835,9 @@ impl TerminalView {
             }
             out
         });
+        if !out.is_empty() {
+            self.deselect()
+        }
         self.session().write(out);
         self.queue_draw();
         Stop
@@ -788,6 +846,7 @@ impl TerminalView {
         if s.is_empty() || self.imp().exited.get() {
             return;
         }
+        self.deselect();
         self.session().with(|t| t.scroll_to_bottom());
         self.session().write(s.as_bytes().to_vec());
         self.queue_draw()
@@ -802,9 +861,14 @@ impl TerminalView {
         ((x.max(0) / f.cw) as usize, x, y)
     }
     /// Celda más cercana, para seleccionar.
-    fn point(&self, t: &Terminal, p: (f64, f64)) -> GridPoint {
+    fn point(&self, t: &Terminal, p: (f64, f64), rectangular: bool) -> GridPoint {
         let (col, _, y) = self.place(p);
         match t.hit(col, y) {
+            // Un rectángulo sigue al ratón aunque la fila acabe antes, como la del comando.
+            Hit::Cell(p) | Hit::Gap(p) if rectangular => {
+                let from = t.layout().rows.iter().find(|r| r.line == p.line).map_or(0, |r| r.from);
+                GridPoint::new(p.line, (col + from).min(t.cols() - 1))
+            }
             Hit::Cell(p) | Hit::Gap(p) => p,
             // La primera fila bajo la cabecera o, si no se ve, la última de encima.
             Hit::Header { card, col } => {
@@ -859,6 +923,11 @@ impl TerminalView {
                 return self.open_url(&u);
             }
         }
+        let near = |o: (f64, f64)| (o.0 - p.0).abs() < 5.0 && (o.1 - p.1).abs() < 5.0;
+        let n = i.last_click.get().filter(|(t, o, _)| button == 1 && t.elapsed() < CLICKS && near(*o)).map_or(1, |c| c.2 % 3 + 1);
+        if button == 1 && self.press_button(p, n > 1) {
+            return i.last_click.set(Some((Instant::now(), p, n)));
+        }
         let code = match button {
             1 => 0,
             2 => 1,
@@ -872,11 +941,10 @@ impl TerminalView {
             2 => self.paste_from(&self.primary_clipboard()),
             3 => self.context_menu(p),
             _ => {
-                let near = |o: (f64, f64)| (o.0 - p.0).abs() < 5.0 && (o.1 - p.1).abs() < 5.0;
-                let n = i.last_click.get().filter(|(t, o, _)| t.elapsed() < CLICKS && near(*o)).map_or(1, |c| c.2 % 3 + 1);
+                self.deselect();
                 i.last_click.set(Some((Instant::now(), p, n)));
                 let drag = self.session().with(|t| {
-                    let point = self.point(t, p);
+                    let point = self.point(t, p, s.contains(gdk::ModifierType::ALT_MASK));
                     let mut drag = Drag { anchor: point, origin: p, unit: n };
                     if let (true, Some(sel)) = (s.contains(gdk::ModifierType::SHIFT_MASK), t.selection) {
                         drag.anchor = sel.anchor;
@@ -929,7 +997,7 @@ impl TerminalView {
         let Some(d) = i.drag.get() else { return };
         let at = i.pointer.get();
         self.session().with(|t| {
-            let p = self.point(t, at);
+            let p = self.point(t, at, rectangular);
             if d.unit == 1 && p == d.anchor && (at.0 - d.origin.0).abs() < self.font().cell().0 / 2.0 {
                 return;
             }
@@ -945,6 +1013,12 @@ impl TerminalView {
     }
     pub fn mouse_up(&self, s: gdk::ModifierType) {
         let i = self.imp();
+        // Puede venir otro clic: hasta entonces, el botón tampoco se mueve.
+        let clicks = || CLICKS.max(Duration::from_millis(self.settings().gtk_double_click_time().max(0) as u64));
+        if let Some(b) = i.cards.pressed.take() {
+            self.release_button(b);
+            return self.follow_soon(clicks());
+        }
         let drag = i.drag.take();
         if let Some(a) = i.autoscroll.take() {
             a.remove()
@@ -959,12 +1033,13 @@ impl TerminalView {
         });
         if drag.is_some() {
             // Tras un clic puede venir otro en el mismo sitio: hasta entonces, el texto no se mueve.
-            let clicks = CLICKS.max(Duration::from_millis(self.settings().gtk_double_click_time().max(0) as u64));
-            self.follow_soon(if selected.is_some_and(|d| d.unit == 1) { SETTLE } else { clicks })
+            self.follow_soon(if selected.is_some_and(|d| d.unit == 1) { SETTLE } else { clicks() });
+            self.pointer_released(s)
         }
         if let Some(b) = i.button.get() {
             self.report(MouseKind::Release, b, i.pointer.get(), s);
-            return i.button.set(None);
+            i.button.set(None);
+            return self.pointer_released(s);
         }
         if selected.is_some() {
             if let Some(text) = self.session().with(|t| t.selected_text()) {
@@ -974,25 +1049,6 @@ impl TerminalView {
                     self.clipboard().set_text(&text)
                 }
             }
-        }
-    }
-    fn update_hover(&self, s: gdk::ModifierType) {
-        if !s.contains(gdk::ModifierType::CONTROL_MASK) {
-            return self.set_hover(0);
-        }
-        let (id, url) = self.session().with(|t| {
-            let Some(p) = self.cell_at(t, self.imp().pointer.get()) else { return (0, false) };
-            (t.line(p.line).and_then(|l| l.cells.get(p.col)).map_or(0, |c| c.link), t.url_at(p).is_some())
-        });
-        self.set_hover(id);
-        if url {
-            self.set_cursor_from_name(Some("pointer"))
-        }
-    }
-    fn set_hover(&self, id: u16) {
-        self.set_cursor_from_name(Some("text"));
-        if self.imp().hover.replace(id) != id {
-            self.queue_draw()
         }
     }
     fn open_url(&self, u: &str) {
@@ -1059,7 +1115,7 @@ impl TerminalView {
     }
     fn follow_if_close(&self) {
         // Con el botón pulsado, la vista no se mueve bajo el puntero: se vuelve a mirar al soltarlo.
-        if self.imp().drag.get().is_some() {
+        if self.imp().drag.get().is_some() || self.imp().cards.pressed.get().is_some() {
             return;
         }
         let follow = self.session().with(|t| {
@@ -1128,7 +1184,11 @@ impl TerminalView {
         self.imp().glide.replace(Some(id));
     }
     fn context_menu(&self, p: (f64, f64)) {
-        let m = gtk::PopoverMenu::from_model(Some(&ui::context_menu(&self.config())));
+        let items = self.card_items(p);
+        let m = gtk::PopoverMenu::from_model(Some(&ui::context_menu(&self.config(), &items)));
+        for (title, _, reason) in items {
+            ui::explain(m.upcast_ref(), title, reason)
+        }
         m.set_parent(self);
         m.set_has_arrow(false);
         m.set_halign(gtk::Align::Start);
@@ -1166,6 +1226,7 @@ impl TerminalView {
         }
         let (v, text) = (self.clone(), s.to_string());
         let go = move || {
+            v.deselect();
             v.session().with(|t| t.scroll_to_bottom());
             v.session().paste(&text);
             v.queue_draw()
@@ -1191,6 +1252,8 @@ impl TerminalView {
             "copy_to_clipboard" => {
                 if let Some(s) = self.session().with(|t| t.selected_text()) {
                     self.clipboard().set_text(&s)
+                } else if let Some(id) = self.selected_card() {
+                    self.act(CardAction::CopyOutput, id)
                 }
             }
             "paste_from_clipboard" => self.paste_from(&self.clipboard()),
@@ -1205,6 +1268,8 @@ impl TerminalView {
             "scroll_page_up" => with(&|t| t.scroll_view(page)),
             "scroll_page_down" => with(&|t| t.scroll_view(-page)),
             "text" => self.send_text(&unescape(arg)),
+            "previous_command" => self.select_card(-1),
+            "next_command" => self.select_card(1),
             "start_search" => self.start_search(),
             "navigate_search" => self.navigate(if arg == "previous" { 1 } else { -1 }),
             _ => return false,
@@ -1317,6 +1382,13 @@ fn whole(rest: &Cell<f64>, delta: f64) -> i64 {
     let total = rest.get() + delta;
     rest.set(total.fract());
     total as i64
+}
+/// Si el dispositivo avisa de que se levantan los dedos: solo entonces se puede esperar a ese aviso.
+pub fn tells_end(source: Option<gdk::InputSource>) -> bool {
+    source == Some(gdk::InputSource::Touchpad)
+}
+fn source(c: &gtk::EventControllerScroll) -> Option<gdk::InputSource> {
+    c.current_event_device().map(|d| d.source())
 }
 fn quote_files(l: &gdk::FileList) -> String {
     l.files().iter().filter_map(|f| f.path()).map(|p| quote(&p.to_string_lossy())).collect::<Vec<_>>().join(" ")

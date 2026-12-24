@@ -49,7 +49,7 @@ pub fn watch_appearance(app: &gtk::Application, changed: impl Fn() + 'static) {
     std::mem::forget(s) // dura lo que la aplicación
 }
 
-fn mix(a: u32, b: u32, f: f64) -> u32 {
+pub fn mix(a: u32, b: u32, f: f64) -> u32 {
     [16, 8, 0].iter().fold(0, |o, s| {
         let (x, y) = ((a >> s & 0xFF) as f64, (b >> s & 0xFF) as f64);
         o | ((x + (y - x) * f).round() as u32) << s
@@ -331,13 +331,31 @@ pub fn menu(c: &Config, sections: &[&[(&str, &str)]]) -> gio::Menu {
     }
     m
 }
-pub fn context_menu(c: &Config) -> gio::Menu {
-    menu(c, &[
+/// `card`: título y acción, del grupo `card`, de lo que se puede hacer con la tarjeta bajo el ratón.
+pub fn context_menu(c: &Config, card: &[(&str, &str, Option<&str>)]) -> gio::Menu {
+    let m = menu(c, &[
         &[("Copiar", "copy_to_clipboard"), ("Pegar", "paste_from_clipboard")],
         &[("Dividir a la derecha", "new_split:right"), ("Dividir abajo", "new_split:down")],
         &[("Limpiar", "clear_screen"), ("Reiniciar terminal", "reset")],
         &[("Cerrar panel", "close_surface")],
-    ])
+    ]);
+    if !card.is_empty() {
+        let part = gio::Menu::new();
+        card.iter().for_each(|(title, action, _)| part.append(Some(title), Some(&format!("card.{action}"))));
+        m.insert_section(1, None, &part)
+    }
+    m
+}
+/// Ayuda en un elemento de un menú: el modelo no la admite.
+pub fn explain(menu: &gtk::Widget, title: &str, text: Option<&str>) {
+    let mut next = menu.first_child();
+    while let Some(w) = next {
+        if w.find_property("text").is_some_and(|p| p.value_type() == String::static_type()) && w.property::<Option<String>>("text").as_deref() == Some(title) {
+            w.set_tooltip_text(text)
+        }
+        explain(&w, title, text);
+        next = w.next_sibling()
+    }
 }
 pub fn main_menu(c: &Config) -> gio::Menu {
     let m = menu(c, &[

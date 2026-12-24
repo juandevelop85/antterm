@@ -16,6 +16,6 @@ conf=$(nix-build --no-out-link -E 'with import <nixpkgs> {}; fontconfig.out')/et
 nix eval --raw --impure --expr "builtins.replaceStrings [ \"</fontconfig>\" ] [ \"<include>$conf</include></fontconfig>\" ] (builtins.readFile $FONTCONFIG_FILE)" > /tmp/fonts.conf
 exec nix-shell -p bashInteractive sway-unwrapped wtype grim vim less python3 git procps ncurses --run "
 cd /src
-bash linux/desktop.sh timeout 90 /nix/antterm-result/bin/antterm --smoke-test $out/interna > /tmp/1.log 2>&1 & a=\$!
-FONTCONFIG_FILE=/tmp/fonts.conf bash linux/desktop.sh timeout 90 python3 linux/input-test.py /nix/antterm-result/bin/antterm $out/entrada > /tmp/2.log 2>&1 & b=\$!
+bash linux/desktop.sh timeout 240 /nix/antterm-result/bin/antterm --smoke-test $out/interna > /tmp/1.log 2>&1 & a=\$!
+FONTCONFIG_FILE=/tmp/fonts.conf bash linux/desktop.sh timeout 240 python3 linux/input-test.py /nix/antterm-result/bin/antterm $out/entrada > /tmp/2.log 2>&1 & b=\$!
 bad=0; wait \$a || bad=1; wait \$b || bad=1; cat /tmp/1.log /tmp/2.log; exit \$bad"
