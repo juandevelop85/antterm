@@ -5,21 +5,26 @@ Terminal nativa para macOS y Linux. Inicia tu shell real en un PTY e interpreta 
 | | macOS | Linux |
 |---|---|---|
 | Interfaz | AppKit, SwiftUI y Metal | GTK 4 (Wayland o X11) |
-| Motor | Swift, sin dependencias de terceros | Rust (`rust/core`) |
-| Código | `Sources/` | `rust/` |
+| Motor | Rust (`rust/core`) | El mismo |
+| Código de la interfaz | `Sources/` | `rust/linux` |
 
 Lo que sigue describe la app de macOS; [antTerm en Linux](#antterm-en-linux) recoge lo que cambia.
  [Ghostty](https://ghostty.org/docs) sirvió de referencia de interfaz y documentación pública; no se ha copiado código suyo.
 
-## Por qué Swift en macOS
+## Por qué Rust y Swift
 
-- Acceso directo a AppKit, Metal y CoreText: pestañas nativas, teclas muertas/IME y menús sin capas intermedias.
-- Compila a código nativo; las rutas críticas trabajan sobre búferes contiguos.
-- Un módulo mínimo en C crea el PTY, porque `fork` no es seguro desde Swift.
+- **Motor en Rust:** emulador, PTY, configuración y Git se escriben una sola vez para los dos sistemas. En las mediciones fue tan rápido o más que el motor anterior en Swift.
+- **Interfaz de macOS en Swift:** acceso directo a AppKit, Metal y CoreText, con pestañas nativas, teclas muertas/IME y menús sin capas intermedias.
 
 ## Compilar y ejecutar
 
-Requisitos: macOS 14 o posterior, un Mac con Metal y las Command Line Tools con Swift 6 (no hace falta Xcode). No descarga nada.
+Requisitos: macOS 14 o posterior, un Mac con Metal y las Command Line Tools con Swift 6 (no hace falta Xcode) y Rust con Cargo (probado con 1.90). La única dependencia externa del motor en Mac es el crate `libc`; si no lo tienes ya, descárgalo una vez:
+
+```bash
+cargo fetch --locked --manifest-path rust/ffi/Cargo.toml
+```
+
+El resto se compila sin red:
 
 ```bash
 Tools/build.sh
@@ -91,13 +96,17 @@ Para usar otro archivo: `open -n build/antTerm.app --args --config /ruta/config`
 teclado/ratón → TerminalView → Session → PTY → shell
                                   ↑ hilo lector
 pantalla ← Metal ← Renderer ← Terminal (estado VT, protegido por un cerrojo)
+
+Session y Terminal son envoltorios de Swift; el PTY, los hilos y el estado viven en Rust.
 ```
 
 | Ruta | Contenido |
 |---|---|
-| `Sources/CPty` | `forkpty`/`execve`, tamaño del PTY, proceso y directorio actuales |
-| `Sources/TerminalCore` | Analizador, pantalla, historial, selección, codificación de entrada, sesión, configuración y árbol de divisiones; sin AppKit |
-| `Sources/GitKit` | Repositorio (`git`), PR (`gh`) y trazado del grafo; sin interfaz |
+| `rust/core` | Motor: analizador, pantalla, historial, selección, codificación de entrada, sesión, configuración y Git; sin interfaz |
+| `rust/ffi`, `Sources/CAnt` | El motor como biblioteca estática con funciones de C, y su cabecera |
+| `Sources/AntBridge` | Paso de datos entre Swift y Rust |
+| `Sources/TerminalCore` | El terminal, las sesiones y la configuración como tipos de Swift, y el árbol de divisiones; sin AppKit |
+| `Sources/GitKit` | Repositorio, PR y grafo como tipos de Swift; sin interfaz |
 | `Sources/antTerm` | Ventanas, vista, menús, panel Git (SwiftUI), atlas de glifos (CoreText), render (Metal) y prueba de humo |
 | `Tools` | Compilación, pruebas, tablas Unicode e icono |
 
@@ -111,7 +120,7 @@ El panel Git ejecuta el `git` instalado en una cola aparte, sin pasar por un she
 Tools/test.sh
 ```
 
-Son 78 pruebas: secuencias VT, Unicode, historial, entrada, configuración, divisiones, entrada aleatoria y Git (repositorios temporales con remotos en disco). Doce ejecutan procesos en PTY reales, entre ellos zsh, vim, Neovim, less, top y curses. La de Neovim se omite si no está en `/opt/homebrew/bin`; la de curses necesita `python3`.
+Primero pasa las 79 pruebas del motor en Rust y después 80 en Swift, que lo recorren entero a través de los envoltorios: secuencias VT, Unicode, historial, entrada, configuración, divisiones, entrada aleatoria y Git (repositorios temporales con remotos en disco). Catorce de las de Swift ejecutan procesos en PTY reales, entre ellos zsh, vim, Neovim, less, top y curses. La de Neovim se omite si no está en `/opt/homebrew/bin`; la de curses necesita `python3`.
 
 ```bash
 build/antTerm.app/Contents/MacOS/antTerm --smoke-test /tmp/ant-humo
@@ -119,7 +128,7 @@ build/antTerm.app/Contents/MacOS/antTerm --smoke-test /tmp/ant-humo
 
 La prueba de humo abre la app real durante unos segundos y hace 52 comprobaciones con eventos de teclado y ratón: comandos, Ctrl+C, copiar/pegar, búsqueda, vim, redimensionado, divisiones, pestañas y panel Git. La parte de PR usa un `gh` simulado; no se ha creado ninguna PR real. Guarda capturas del render y usa un portapapeles privado. Los eventos son sintéticos: no sustituye a usarla a mano, sobre todo con IME, varios monitores o pantalla completa.
 
-Última medición de referencia (M3 Pro, 110×34, una sola ejecución): `seq 1 400000` en 0,61 s. No se ha comparado con Ghostty.
+Última medición de referencia (M3 Pro, 110×34): `seq 1 400000` en 0,5 s y 0,014 ms para preparar un fotograma, igual que con el motor anterior. No se ha comparado con Ghostty.
 
 ## Limitaciones frente a Ghostty
 
@@ -140,11 +149,12 @@ Además:
 - Los atajos con `[` y `]` no son accesibles en algunos teclados, como el español; usa ⌃Tab y ⌘⌥ flechas o reasígnalos.
 - El panel Git no prepara fragmentos sueltos de un archivo, no edita conflictos ni hace rebase interactivo, y no gestiona submódulos. Las claves SSH con contraseña deben estar en el agente. Un filtro `clean` definido en `.git/config` sí puede ejecutarse al leer el estado, como con `git status`.
 - El panel sigue el directorio del shell, no el de programas o sesiones SSH que ejecutes dentro.
+- El árbol de divisiones es lo único del motor que sigue escrito dos veces (Swift y Rust): en cada sistema organiza vistas de su propia interfaz.
 - La búsqueda y la recomposición recorren todo el historial: con límites muy altos se notarán.
 
 ## antTerm en Linux
 
-Una app GTK 4 sobre un motor en Rust que porta el de Swift: mismas funciones, mismo panel Git y el mismo formato de configuración.
+Una app GTK 4 sobre el mismo motor: mismas funciones, mismo panel Git y el mismo formato de configuración.
 
 ### Compilar e instalar
 
@@ -208,7 +218,7 @@ La configuración está en `~/.config/antterm/config`; las opciones, en [rust/li
 
 | Ruta | Contenido |
 |---|---|
-| `rust/core` | Terminal, PTY, configuración, divisiones y Git; sin interfaz, compila en Linux y macOS |
+| `rust/core` | El motor compartido, y las divisiones de la versión de Linux |
 | `rust/linux` | Ventanas, vista, panel Git y prueba interna, en GTK 4 |
 | `linux`, `Tools/linux.sh` | Instalación y entorno de pruebas en un contenedor |
 
@@ -222,7 +232,7 @@ Tools/test-linux.sh
 
 Necesita Podman. La primera vez crea una imagen a partir de `rust:slim` con paquetes de Debian ([linux/Containerfile](linux/Containerfile)). Ejecuta tres grupos y guarda capturas en `build/pruebas-linux`:
 
-- **Motor:** 79 pruebas, las mismas de Swift adaptadas. Pasan en Linux y en macOS. La de Neovim se omite si no está instalado, como en ese contenedor.
+- **Motor:** las mismas 79 pruebas que en macOS. La de Neovim se omite si no está instalado, como en ese contenedor.
 - **App por dentro:** 68 comprobaciones de terminal, pestañas, divisiones y panel Git, con repositorios temporales y un `gh` simulado.
 - **Teclado y ratón:** 24 comprobaciones con un teclado y un ratón virtuales en un escritorio Wayland (sway) sin pantalla.
 
@@ -234,20 +244,25 @@ Tools/test-nix.sh
 
 Usa el nixpkgs incluido en la imagen `nixos/nix` (GTK 4.24), no el fijado en `flake.lock`.
 
-Velocidad del motor en un M3 Pro con la misma entrada (mejor de 5; mide el análisis, sin dibujar):
+### Velocidad del motor
 
-| Entrada | Rust | Swift |
+Un M3 Pro, la misma entrada y el mismo programa de medida contra el motor actual y el anterior en Swift, ya retirado:
+
+| Prueba | Rust | Swift (retirado) |
 |---|---|---|
-| Texto sencillo | 300 MB/s | 187 MB/s |
-| Color y UTF-8 | 173 MB/s | 52 MB/s |
+| Analizar texto sencillo | 315 MB/s | 193 MB/s |
+| Analizar color y UTF-8 | 167 MB/s | 51 MB/s |
+| `cat` de 12 MB con color, por el PTY | 136 ms | 355 ms |
+| `seq 1 400000`, por el PTY | 380 ms | 370 ms |
+| Buscar en 10 000 líneas | 2,2 ms | 11,7 ms |
+| Leer una pantalla de 200×60 para dibujarla | 6,9 µs | 1,9 µs |
 
 ### Límites propios de Linux
 
 - Solo se ha probado en ARM64, dentro de contenedores de Debian 13 y de Nix, con sway y dibujando por software. Faltan por probar x86_64 (el paquete Nix se evalúa, pero no se ha compilado), una GPU real, X11, GNOME, KDE y un NixOS o antOS arrancado.
 - No se han probado métodos de entrada como IBus o Fcitx, ni emoji y caracteres chinos o japoneses en pantalla: el contenedor no tiene esas fuentes.
 - Los cambios hechos por otros programas en subcarpetas pueden tardar unos 3 segundos en aparecer en el panel, y solo se consultan con la ventana activa.
-- La app de macOS sigue usando el motor en Swift. Hasta que se unifiquen, cada corrección del motor hay que hacerla en los dos.
 
 ## Licencias
 
-La app de macOS no incluye código ni fuentes de terceros; usa frameworks del sistema y las fuentes instaladas. La de Linux usa GTK (LGPL) como biblioteca del sistema y enlaza crates de Rust, entre ellos `gtk4` y `libc`; casi todos MIT o Apache-2.0; incluye sus avisos si distribuyes binarios. Las tablas de anchura derivan de la Unicode Character Database (© Unicode, Inc., [Unicode License v3](https://www.unicode.org/license.txt)). El proyecto aún no declara licencia propia: decídela antes de distribuirlo.
+La app de macOS usa frameworks del sistema y las fuentes instaladas, y enlaza la biblioteca estándar de Rust y el crate `libc` (ambos MIT o Apache-2.0). La de Linux usa GTK (LGPL) como biblioteca del sistema y enlaza crates de Rust, entre ellos `gtk4` y `libc`; casi todos MIT o Apache-2.0; incluye sus avisos si distribuyes binarios. Las tablas de anchura derivan de la Unicode Character Database (© Unicode, Inc., [Unicode License v3](https://www.unicode.org/license.txt)). El proyecto aún no declara licencia propia: decídela antes de distribuirlo.

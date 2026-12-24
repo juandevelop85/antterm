@@ -30,6 +30,7 @@ pub const fn rgb(r: u32, g: u32, b: u32) -> u32 {
 const CLUSTER: u32 = 0x8000_0000;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+#[repr(C)]
 pub struct Cell {
     /// Escalar Unicode, 0 si está vacía, o `CLUSTER | índice` en la tabla de grafemas.
     pub cp: u32,

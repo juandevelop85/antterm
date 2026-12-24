@@ -236,6 +236,8 @@ impl Terminal {
     pub fn cursor_y(&self) -> usize { self.cur.y }
     pub fn cursor_style(&self) -> (CursorShape, bool) { (self.cursor_shape, self.cursor_blink) }
     pub fn colors(&self) -> &ColorScheme { &self.colors }
+    pub fn base_colors(&self) -> &ColorScheme { &self.base_colors }
+    pub fn default_cursor(&self) -> (CursorShape, bool) { (self.default_shape, self.default_blink) }
     pub fn kitty_flags(&self) -> u32 { *self.kitty_stack.last().unwrap_or(&0) }
     pub fn view_offset(&self) -> usize { self.view_offset }
     pub fn sync_started(&self) -> Option<Instant> { self.sync_started }

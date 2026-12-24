@@ -1,0 +1,19 @@
+# Motor para la app nativa de macOS: biblioteca estática con ABI C (cabecera en Sources/CAnt/ant.h).
+# Espacio de trabajo propio: así compilar en Mac no exige las dependencias de la interfaz GTK.
+[workspace]
+
+[package]
+name = "antterm-ffi"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+antterm-core = { path = "../core" }
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+panic = "abort"

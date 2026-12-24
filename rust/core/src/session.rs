@@ -6,8 +6,8 @@ use std::ffi::{CStr, CString};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub struct SessionOptions {
@@ -41,6 +41,8 @@ pub struct Session {
     reaped: Mutex<bool>,
     closed: AtomicBool,
     writer: Mutex<Option<Sender<Vec<u8>>>>,
+    /// Lo pendiente de escribir, hasta que `run` lanza el hilo que lo envía.
+    queue: Mutex<Option<Receiver<Vec<u8>>>>,
 }
 
 pub fn home() -> String {
@@ -141,6 +143,13 @@ fn poll<const N: usize>(fds: [(RawFd, i16); N], ms: i32) -> [i16; N] {
 
 impl Session {
     pub fn start(o: SessionOptions, handler: impl SessionHandler, configure: impl FnOnce(&mut Terminal)) -> io::Result<Arc<Session>> {
+        let s = Self::open(o, configure)?;
+        s.run(handler)?;
+        Ok(s)
+    }
+
+    /// Crea el proceso sin leer todavía su salida; `run` empieza a atenderlo.
+    pub fn open(o: SessionOptions, configure: impl FnOnce(&mut Terminal)) -> io::Result<Arc<Session>> {
         let mut terminal = Terminal::new(o.cols, o.rows, o.scrollback);
         configure(&mut terminal);
 
@@ -157,46 +166,60 @@ impl Session {
         let (pid, fd) = spawn(&c(path)?, &argv, &envp, &c(o.directory.unwrap_or_else(home))?, ws)?;
 
         let (tx, rx) = channel::<Vec<u8>>();
-        let s = Arc::new(Session {
+        Ok(Arc::new(Session {
             terminal: Mutex::new(terminal), waiting: AtomicUsize::new(0), fd, pid, reaped: Mutex::new(false),
             closed: AtomicBool::new(false), writer: Mutex::new(Some(tx)),
-        });
+            queue: Mutex::new(Some(rx)),
+        }))
+    }
+
+    /// Lanza los hilos de lectura, escritura y espera. Se llama una sola vez.
+    pub fn run(self: &Arc<Self>, handler: impl SessionHandler) -> io::Result<()> {
+        let rx = self.queue.lock().unwrap().take().ok_or(io::ErrorKind::AlreadyExists)?;
         // En Linux un proceso en segundo plano puede retener el PTY tras salir el shell:
         // el lector termina cuando este hilo avisa, sin esperar a un EOF que quizá no llegue.
         let (exit_r, exit_w) = pipe()?;
         let (exit_tx, exit_rx) = channel();
-        let me = s.clone();
+        let me = self.clone();
         std::thread::Builder::new().name("pty-espera".into()).spawn(move || {
             let code = me.wait_child();
             let _ = exit_tx.send(code);
             drop(exit_w)
         })?;
-        let me = s.clone();
+        let me = self.clone();
         std::thread::Builder::new().name("pty-escritura".into()).spawn(move || {
             for bytes in rx {
                 me.write_all(&bytes)
             }
         })?;
-        let me = s.clone();
+        let me = self.clone();
         std::thread::Builder::new().name("pty-lectura".into()).spawn(move || {
+            #[cfg(target_os = "macos")]
+            unsafe {
+                // Lo que se ve en pantalla depende de este hilo: misma prioridad que la interfaz.
+                libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+            }
             me.read_loop(&handler, exit_r.as_raw_fd());
             let code = exit_rx.recv().unwrap_or(-1);
             me.closed.store(true, Ordering::SeqCst);
             me.writer.lock().unwrap().take();
             handler.exit(code)
         })?;
-        Ok(s)
+        Ok(())
     }
 
     pub fn pid(&self) -> i32 {
         self.pid
     }
 
-    pub fn with<T>(&self, body: impl FnOnce(&mut Terminal) -> T) -> T {
+    pub fn lock(&self) -> MutexGuard<'_, Terminal> {
         self.waiting.fetch_add(1, Ordering::SeqCst);
-        let mut t = self.terminal.lock().unwrap();
+        let t = self.terminal.lock().unwrap();
         self.waiting.fetch_sub(1, Ordering::SeqCst);
-        body(&mut t)
+        t
+    }
+    pub fn with<T>(&self, body: impl FnOnce(&mut Terminal) -> T) -> T {
+        body(&mut self.lock())
     }
 
     fn read_loop(&self, h: &impl SessionHandler, exited: RawFd) {

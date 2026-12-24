@@ -1,4 +1,4 @@
-import CPty
+import AntBridge
 import Foundation
 
 public enum SessionError: Error, CustomStringConvertible {
@@ -8,7 +8,7 @@ public enum SessionError: Error, CustomStringConvertible {
     }
 }
 
-/// Un proceso en un PTY conectado a un `Terminal`. Lee en su propio hilo.
+/// Un proceso en un PTY conectado a un `Terminal`. El motor lee y escribe en sus propios hilos.
 public final class Session {
     public struct Options {
         public var command: [String]? = nil
@@ -18,178 +18,67 @@ public final class Session {
         public init() {}
     }
 
+    private let ptr: OpaquePointer
     private let terminal: Terminal
-    private var mutex = UnsafeMutablePointer<pthread_mutex_t>.allocate(capacity: 1)
-    private let writer = DispatchQueue(label: "antterm.pty.write")
-    private let fd: Int32
     public let pid: pid_t
-    private let stateLock = NSLock()
-    private var closed = false
-    private var reaped = false
 
     /// Se llaman desde el hilo lector.
     public var onOutput: (() -> Void)?
     public var onEvent: ((TerminalEvent) -> Void)?
     public var onExit: ((Int32) -> Void)?
 
-    public static var loginShell: String {
-        if let pw = getpwuid(getuid()), let s = pw.pointee.pw_shell {
-            let shell = String(cString: s)
-            if access(shell, X_OK) == 0 { return shell }
-        }
-        return "/bin/zsh"
-    }
-
-    public static func childEnvironment(_ base: [String: String] = ProcessInfo.processInfo.environment) -> [String: String] {
-        var env = base
-        for k in ["TERM_SESSION_ID", "COLUMNS", "LINES", "TERMCAP", "ITERM_SESSION_ID", "TERMINFO", "SHLVL", "NO_COLOR",
-                  "__CFBundleIdentifier", "GHOSTTY_RESOURCES_DIR", "GHOSTTY_BIN_DIR", "GHOSTTY_SHELL_FEATURES"] { env[k] = nil }
-        env["TERM"] = "xterm-256color"
-        env["COLORTERM"] = "truecolor"
-        env["TERM_PROGRAM"] = "antTerm"
-        env["TERM_PROGRAM_VERSION"] = antVersion
-        env["SHELL"] = loginShell
-        if env["LC_ALL"] == nil && env["LC_CTYPE"] == nil && env["LANG"] == nil {
-            let id = Locale.current.identifier.split(separator: "@")[0]
-            let lang = "\(id).UTF-8"
-            env["LANG"] = access("/usr/share/locale/\(lang)", R_OK) == 0 ? lang : "en_US.UTF-8"
-        }
-        return env
+    /// Una app gráfica no hereda el idioma del shell: se deduce del sistema.
+    private static var language: [String: String] {
+        let env = ProcessInfo.processInfo.environment
+        guard ["LC_ALL", "LC_CTYPE", "LANG"].allSatisfy({ env[$0] == nil }) else { return [:] }
+        let lang = "\(Locale.current.identifier.split(separator: "@")[0]).UTF-8"
+        return ["LANG": access("/usr/share/locale/\(lang)", R_OK) == 0 ? lang : "en_US.UTF-8"]
     }
 
     public init(_ o: Options, configure: (Terminal) -> Void = { _ in }) throws {
-        terminal = Terminal(cols: o.cols, rows: o.rows, scrollback: o.scrollback)
+        var w = Writer()
+        w.bool(o.command != nil); if let c = o.command { w.strings(c) }
+        w.opt(o.directory); w.pairs(Self.language.merging(o.environment) { $1 })
+        w.int(o.cols); w.int(o.rows); w.int(o.scrollback)
+        var error: Int32 = 0
+        guard let p = ant_session_open(w.data, w.data.count, &error) else { throw SessionError.spawn(error) }
+        ptr = p; pid = ant_session_pid(p)
+        // La dirección del terminal no cambia mientras viva la sesión; solo se usa con el cerrojo.
+        var t: OpaquePointer?
+        let lock = ant_session_lock(p, &t)
+        terminal = Terminal(borrowing: t!)
         configure(terminal)
-
-        // Sin comando: shell de inicio de sesión (argv[0] con guion).
-        let shell = Self.loginShell
-        let path = o.command?.first ?? shell
-        let args = o.command ?? ["-" + (shell as NSString).lastPathComponent]
-        let env = Self.childEnvironment().merging(o.environment) { $1 }.map { "\($0)=\($1)" }
-        var argv: [UnsafeMutablePointer<CChar>?] = args.map { strdup($0) } + [nil]
-        var envp: [UnsafeMutablePointer<CChar>?] = env.map { strdup($0) } + [nil]
-        defer { argv.forEach { free($0) }; envp.forEach { free($0) } }
-        var master: Int32 = -1
-        let cell = terminal.cellPixelSize
-        let dir = o.directory ?? NSHomeDirectory()
-        let child = ant_pty_spawn(path, &argv, &envp, dir, UInt16(o.rows), UInt16(o.cols),
-                                   UInt16(clamping: o.cols * cell.w), UInt16(clamping: o.rows * cell.h), &master)
-        guard child > 0 else { throw SessionError.spawn(errno) }
-        pid = child; fd = master
-
-        // Reparto justo: la interfaz no espera indefinidamente durante una avalancha de salida.
-        var attr = pthread_mutexattr_t()
-        pthread_mutexattr_init(&attr)
-        pthread_mutexattr_setpolicy_np(&attr, PTHREAD_MUTEX_POLICY_FAIRSHARE_NP)
-        pthread_mutex_init(mutex, &attr)
-        pthread_mutexattr_destroy(&attr)
+        ant_session_unlock(lock)
     }
-    deinit {
-        pthread_mutex_destroy(mutex); mutex.deallocate()
-    }
+    deinit { ant_session_free(ptr) }
 
-    /// Empieza a leer; llamar tras asignar los callbacks.
+    /// Empieza a leer; llamar tras asignar los callbacks. El hilo lector retiene la sesión hasta que el proceso termina.
     public func start() {
-        let t = Thread { [self] in readLoop() }
-        t.name = "antterm.pty.read"; t.qualityOfService = .userInteractive; t.stackSize = 1 << 20
-        t.start()
+        _ = ant_session_run(ptr, AntHandler(
+            ctx: Unmanaged.passRetained(self).toOpaque(),
+            output: { p in autoreleasepool { Unmanaged<Session>.fromOpaque(p).takeUnretainedValue().onOutput?() } },
+            event: { p, kind, s, n in autoreleasepool { Unmanaged<Session>.fromOpaque(p).takeUnretainedValue().onEvent?(TerminalEvent(kind, s, n)) } },
+            exit: { p, code in autoreleasepool { Unmanaged<Session>.fromOpaque(p).takeUnretainedValue().onExit?(code) } },
+            release: { p in Unmanaged<Session>.fromOpaque(p).release() }))
     }
 
     @discardableResult
     public func withTerminal<T>(_ body: (Terminal) throws -> T) rethrows -> T {
-        pthread_mutex_lock(mutex); defer { pthread_mutex_unlock(mutex) }
+        var t: OpaquePointer?
+        let lock = ant_session_lock(ptr, &t); defer { ant_session_unlock(lock) }
         return try body(terminal)
     }
 
-    private func readLoop() {
-        let size = 1 << 16
-        let buf = UnsafeMutablePointer<UInt8>.allocate(capacity: size)
-        defer { buf.deallocate() }
-        while true {
-            let n = read(fd, buf, size)
-            if n < 0 && errno == EINTR { continue }
-            if n <= 0 { break }
-            let (events, responses) = withTerminal { t -> ([TerminalEvent], [UInt8]) in
-                t.feed(UnsafeBufferPointer(start: buf, count: n))
-                return (t.takeEvents(), t.takeResponses())
-            }
-            if !responses.isEmpty { write(responses) }
-            for e in events { onEvent?(e) }
-            onOutput?()
-        }
-        var status: Int32 = 0
-        while waitpid(pid, &status, 0) < 0 && errno == EINTR {}
-        stateLock.lock(); closed = true; reaped = true; stateLock.unlock()
-        writer.async { [fd] in Darwin.close(fd) }
-        onExit?(ant_exit_code(status))
-    }
-
-    public func write(_ bytes: [UInt8]) {
-        guard !bytes.isEmpty else { return }
-        writer.async { [self] in
-            stateLock.lock(); let dead = closed; stateLock.unlock()
-            if dead { return }
-            bytes.withUnsafeBufferPointer { b in
-                var off = 0
-                while off < b.count {
-                    let n = Darwin.write(fd, b.baseAddress! + off, b.count - off)
-                    if n < 0 { if errno == EINTR { continue }; return }
-                    off += n
-                }
-            }
-        }
-    }
-    public func write(_ s: String) { write(Array(s.utf8)) }
-
+    public func write(_ b: [UInt8]) { ant_session_write(ptr, b, b.count) }
+    public func write(_ s: String) { s.lend { ant_session_write(ptr, $0, $1) } }
     public func send(_ key: KeyInput) { write(withTerminal { $0.encode(key) }) }
     public func paste(_ text: String) { write(withTerminal { $0.encodePaste(text) }) }
-
-    public func resize(cols: Int, rows: Int, cellPixels: (w: Int, h: Int)) {
-        let out = withTerminal { t -> [UInt8] in
-            t.cellPixelSize = cellPixels
-            t.resize(cols: cols, rows: rows)
-            return t.takeResponses()
-        }
-        stateLock.lock()
-        if !closed {
-            _ = ant_pty_resize(fd, UInt16(clamping: rows), UInt16(clamping: cols),
-                                UInt16(clamping: cols * cellPixels.w), UInt16(clamping: rows * cellPixels.h))
-        }
-        stateLock.unlock()
-        write(out)
-    }
+    public func resize(cols: Int, rows: Int, cellPixels: (w: Int, h: Int)) { ant_session_resize(ptr, max(1, cols), max(1, rows), max(0, cellPixels.w), max(0, cellPixels.h)) }
 
     /// Hay un programa en primer plano distinto del shell.
-    public var isBusy: Bool {
-        stateLock.lock(); defer { stateLock.unlock() }
-        if closed { return false }
-        let fg = ant_pty_foreground(fd)
-        return fg > 0 && fg != pid
-    }
-    public var workingDirectory: String? {
-        stateLock.lock(); defer { stateLock.unlock() }
-        if reaped { return nil }
-        var buf = [CChar](repeating: 0, count: 1025)
-        return ant_process_cwd(pid, &buf, buf.count) == 0 ? String(cString: buf) : nil
-    }
-    public var foregroundName: String? {
-        stateLock.lock(); defer { stateLock.unlock() }
-        if closed { return nil }
-        let fg = ant_pty_foreground(fd)
-        var buf = [CChar](repeating: 0, count: 256)
-        return fg > 0 && ant_process_name(fg, &buf, buf.count) == 0 ? String(cString: buf) : nil
-    }
-
+    public var isBusy: Bool { ant_session_busy(ptr) }
+    public var workingDirectory: String? { string(ant_session_directory(ptr)) }
+    public var foregroundName: String? { string(ant_session_foreground(ptr)) }
     /// Cierra como lo haría una ventana de terminal: SIGHUP, y SIGKILL si se resiste.
-    public func terminate() {
-        signalChild(SIGHUP)
-        DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [self] in signalChild(SIGKILL) }
-    }
-    private func signalChild(_ sig: Int32) {
-        stateLock.lock(); defer { stateLock.unlock() }
-        guard !reaped else { return }
-        let fg = ant_pty_foreground(fd)
-        if fg > 0 && fg != pid { killpg(fg, sig) }
-        killpg(pid, sig)
-    }
+    public func terminate() { ant_session_terminate(ptr) }
 }

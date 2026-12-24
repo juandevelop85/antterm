@@ -103,5 +103,29 @@ private let zsh = ["/bin/zsh", "-f", "-i"]
         h.s.write("cd /usr/share; echo ya\r"); #expect(h.waitText("\nya") && h.s.workingDirectory == "/usr/share")
         h.s.terminate(); #expect(h.waitExit() != nil)
     }
+    /// Al terminar el proceso no debe quedar nada: ni la sesión, ni su terminal, ni el PTY.
+    @Test func sessionIsReleasedOnExit() throws {
+        weak var session: Session?
+        var fd = [Int32](repeating: 0, count: 2)
+        for _ in 0..<20 {
+            var o = Session.Options(); o.command = ["/bin/echo", "hola"]
+            let done = DispatchSemaphore(value: 0), s = try Session(o); session = s
+            s.onExit = { _ in done.signal() }; s.start()
+            #expect(done.wait(timeout: .now() + 8) == .success)
+        }
+        let end = Date().addingTimeInterval(3)
+        while session != nil, Date() < end { usleep(10_000) }
+        #expect(session == nil)
+        #expect(pipe(&fd) == 0 && fd[1] < 200); close(fd[0]); close(fd[1])
+    }
+    /// Las opciones llegan enteras al motor y los errores vuelven.
+    @Test func startupErrorsAndOptions() throws {
+        var o = Session.Options(); o.command = ["/bin/sh", "-c", "pwd; echo \"$A|$LANG\"; stty size"]; o.directory = "/usr/share"
+        o.environment = ["A": "ñ 日本", "LANG": "C"]; o.cols = 77; o.rows = 11
+        let done = DispatchSemaphore(value: 0), s = try Session(o); s.onExit = { _ in done.signal() }; s.start(); done.wait()
+        #expect(s.withTerminal { $0.screenText }.hasPrefix("/usr/share\nñ 日本|C\n11 77"))
+        #expect(!s.isBusy && s.workingDirectory == nil && s.foregroundName == nil)
+        o.command = ["/bin/echo", "a\0b"]; #expect(throws: SessionError.self) { try Session(o) }
+    }
     @Test func badCommand() throws { let h = try Harness(["/no/existe"]); #expect(h.waitExit() == 127) }
 }

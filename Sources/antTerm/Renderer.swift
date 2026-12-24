@@ -98,25 +98,27 @@ final class Renderer {
     private func buildOnce(_ t: Terminal, _ f: FrameState) {
         back.removeAll(keepingCapacity: true); front.removeAll(keepingCapacity: true)
         let cw = font.cellW, ch = font.cellH, pad = Float(font.pad), colors = t.colors
-        let baseFg = t.modes.reverseVideo ? colors.background : colors.foreground
-        let baseBg = t.modes.reverseVideo ? colors.foreground : colors.background
+        // Cada propiedad es una llamada al motor: se leen una vez por fotograma.
+        let modes = t.modes, cols = t.cols, rows = t.rows, cursorX = t.cursorX, cursorY = t.cursorY, selection = t.selection
+        let baseFg = modes.reverseVideo ? colors.background : colors.foreground
+        let baseBg = modes.reverseVideo ? colors.foreground : colors.background
         let topAbs = t.viewTopAbs
-        let cursorVisible = t.modes.cursorVisible && t.viewOffset == 0 && f.preedit.isEmpty
+        let cursorVisible = modes.cursorVisible && t.viewOffset == 0 && f.preedit.isEmpty
         let blockCursor = cursorVisible && f.focused && f.cursorOn && t.cursorShape == .block
         let cursorColor = colors.cursor ?? baseFg
 
         colors.palette.withUnsafeBufferPointer { palette in
-            for y in 0..<t.rows {
+            for y in 0..<rows {
                 guard let line = t.line(abs: topAbs + y) else { continue }
                 let py = Float(f.padY + y * ch)
-                let sel = t.selection?.columns(line: topAbs + y, cols: t.cols)
-                let hit = f.searchMatch.flatMap { Selection(anchor: $0.start, head: $0.end).columns(line: topAbs + y, cols: t.cols) }
+                let sel = selection?.columns(line: topAbs + y, cols: cols)
+                let hit = f.searchMatch.flatMap { Selection(anchor: $0.start, head: $0.end).columns(line: topAbs + y, cols: cols) }
                 var runStart = 0, runColor: UInt32 = 0, runOn = false
                 func flush(_ end: Int) {
                     if runOn { back.append(Quad(x: Float(f.padX + runStart * cw), y: py, w: Float((end - runStart) * cw), h: Float(ch), color: runColor)) }
                 }
                 line.cells.withUnsafeBufferPointer { cells in
-                    let count = sel != nil || hit != nil ? t.cols : cells.count
+                    let count = sel != nil || hit != nil ? cols : cells.count
                     for x in 0..<count {
                         let c = x < cells.count ? cells[x] : Cell()
                         let flags = c.flags
@@ -133,7 +135,7 @@ final class Renderer {
                         if c.cp == 0 && flags.rawValue & ~0x2300 == 0 && c.link == 0 || flags.contains(.spacer) { continue }
                         let span = flags.contains(.wide) ? 2 : 1
                         let px = Float(f.padX + x * cw)
-                        let underCursor = blockCursor && y == t.cursorY && (x == t.cursorX || (span == 2 && x + 1 == t.cursorX))
+                        let underCursor = blockCursor && y == cursorY && (x == cursorX || (span == 2 && x + 1 == cursorX))
                         if underCursor { fg = bg == cursorColor ? baseFg : bg }
                         let ink = rgba(fg, flags.contains(.faint) ? 0.55 : 1)
                         if c.cp > 32 && !flags.contains(.invisible) {
@@ -166,10 +168,10 @@ final class Renderer {
 
         // Cursor
         if cursorVisible {
-            let cx = t.cursorX, line = t.line(abs: topAbs + t.cursorY)
+            let cx = cursorX, line = t.line(abs: topAbs + cursorY)
             let onSpacer = line.map { cx < $0.cells.count && $0.cells[cx].flags.contains(.spacer) } ?? false
             let isWide = onSpacer || (line.map { cx < $0.cells.count && $0.cells[cx].flags.contains(.wide) } ?? false)
-            let x = Float(f.padX + (onSpacer ? cx - 1 : cx) * cw), y = Float(f.padY + t.cursorY * ch)
+            let x = Float(f.padX + (onSpacer ? cx - 1 : cx) * cw), y = Float(f.padY + cursorY * ch)
             let w = Float(isWide ? cw * 2 : cw), h = Float(ch), lt = Float(font.line), c = rgba(cursorColor)
             if !f.focused {
                 front.append(Quad(x: x, y: y, w: w, h: lt, color: c)); front.append(Quad(x: x, y: y + h - lt, w: w, h: lt, color: c))
@@ -184,10 +186,10 @@ final class Renderer {
         }
         // Texto en composición (teclas muertas, IME)
         if !f.preedit.isEmpty && t.viewOffset == 0 {
-            let tmp = Terminal(cols: max(2, t.cols), rows: 1, scrollback: 0)
+            let tmp = Terminal(cols: max(2, cols), rows: 1, scrollback: 0)
             tmp.feed(f.preedit)
             let n = max(1, tmp.cursorX)
-            let start = min(t.cursorX, max(0, t.cols - n)), y = Float(f.padY + t.cursorY * ch)
+            let start = min(cursorX, max(0, cols - n)), y = Float(f.padY + cursorY * ch)
             back.append(Quad(x: Float(f.padX + start * cw), y: y, w: Float(n * cw), h: Float(ch), color: rgba(baseBg)))
             for (i, c) in (tmp.line(abs: 0)?.cells ?? []).prefix(n).enumerated() where c.cp > 32 {
                 let g = font.glyph(c.cp, style: 0, wide: c.flags.contains(.wide)) { c.text }
@@ -197,9 +199,9 @@ final class Renderer {
         }
         // Indicador de posición en el historial
         if t.viewOffset > 0 {
-            let total = Float(t.totalLines), area = Float(t.rows * ch), h = max(Float(ch), area * Float(t.rows) / total)
+            let total = Float(t.totalLines), area = Float(rows * ch), h = max(Float(ch), area * Float(rows) / total)
             let y = Float(f.padY) + (area - h) * Float(t.scrollbackCount - t.viewOffset) / Float(max(1, t.scrollbackCount))
-            front.append(Quad(x: Float(f.padX * 2 + t.cols * cw) - 10, y: y, w: 6, h: h, color: rgba(baseFg, 0.45)))
+            front.append(Quad(x: Float(f.padX * 2 + cols * cw) - 10, y: y, w: 6, h: h, color: rgba(baseFg, 0.45)))
         }
         clear = (baseBg, f.opacity)
         dim = f.dim > 0 ? rgba(baseBg, f.dim) : 0

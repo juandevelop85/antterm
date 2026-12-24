@@ -3,6 +3,15 @@ import Testing
 @testable import TerminalCore
 
 private let E = "\u{1b}"
+private extension Terminal {
+    /// Pantalla activa, celda a celda.
+    var lines: [Line] { (0..<rows).map { line(abs: firstAbsLine + scrollbackCount + $0)! } }
+    static func text(of l: Line) -> String {
+        var s = l.cells.filter { $0.flags.isDisjoint(with: [.spacer, .spacerHead]) }.map(\.text).joined()
+        while s.last == " " { s.removeLast() }
+        return s
+    }
+}
 private func term(_ c: Int = 10, _ r: Int = 4, _ s: String = "", scrollback: Int = 100) -> Terminal {
     let t = Terminal(cols: c, rows: r, scrollback: scrollback); t.feed(s); return t
 }
@@ -114,7 +123,9 @@ private func hist(_ t: Terminal) -> [String] {
     }
     @Test func reset() {
         let t = term(10, 3, "\(E)[?1049h\(E)[31;1mxx\(E)[?1000h\(E)[>1u\(E)c")
-        #expect(!t.isAlt && t.pen == Cell() && t.modes.mouse == .off && t.kittyFlags == 0 && t.screenText == "\n\n")
+        #expect(!t.isAlt && t.modes.mouse == .off && t.kittyFlags == 0 && t.screenText == "\n\n")
+        t.feed("x"); var plain = Cell(); plain.cp = 0x78
+        #expect(t.lines[0].cells[0] == plain) // tampoco queda estilo pendiente
     }
     /// Entrada aleatoria: no debe bloquearse ni romper invariantes.
     @Test func fuzz() {

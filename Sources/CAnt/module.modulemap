@@ -1,0 +1,4 @@
+module CAnt {
+    header "ant.h"
+    export *
+}
