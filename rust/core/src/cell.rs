@@ -184,6 +184,10 @@ impl Scrollback {
         let j = self.head + i;
         &self.storage[if j >= self.storage.len() { j - self.storage.len() } else { j }]
     }
+    pub fn get_mut(&mut self, i: usize) -> &mut Line {
+        let (j, n) = (self.head + i, self.storage.len());
+        &mut self.storage[if j >= n { j - n } else { j }]
+    }
     pub fn clear(&mut self) {
         self.dropped += self.storage.len();
         self.storage = Vec::new();

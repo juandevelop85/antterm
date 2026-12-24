@@ -1,6 +1,7 @@
+use crate::cards::Cards;
 use crate::cell::*;
 use crate::parser::ParserState;
-use crate::selection::Selection;
+use crate::selection::{GridPoint, Selection};
 use crate::unicode_tables::{EMOJI, EMOJI_MODIFIER_BASE};
 use std::collections::HashMap;
 use std::time::Instant;
@@ -122,6 +123,7 @@ pub struct Terminal {
     other_lines: Vec<Line>,
     pub(crate) history: Scrollback,
     pub(crate) is_alt: bool,
+    pub(crate) cards: Cards,
 
     pub(crate) cur: Cursor,
     pub(crate) pen: Cell,
@@ -195,6 +197,7 @@ impl Terminal {
         Terminal {
             cols: c, rows: r, modes: Modes::default(), title: String::new(),
             lines: blank_lines(c, r), other_lines: blank_lines(c, r), history: Scrollback::new(scrollback, 0), is_alt: false,
+            cards: Cards::default(),
             cur: Cursor::default(), pen: Cell::default(), saved: SavedCursor::default(), other_saved: SavedCursor::default(),
             top: 0, bottom: r - 1, left: 0, right: c - 1, tabs: default_tabs(0, c).collect(),
             g0_special: false, g1_special: false, shift_out: false, last_printed: 0,
@@ -314,6 +317,7 @@ impl Terminal {
         }
     }
     fn wrap_line(&mut self) {
+        self.touch(self.cur.y);
         self.lines[self.cur.y].wrapped = true;
         self.cur.x = if self.cur.x >= self.left { self.left } else { 0 };
         self.cur.pending_wrap = false;
@@ -340,6 +344,7 @@ impl Terminal {
             let r = self.row_right();
             let (x, y) = (self.cur.x, self.cur.y);
             let n = bytes.len().min(r - x + 1);
+            self.touch(y);
             self.split_wide(y, x, x + n);
             for (cell, &b) in self.lines[y].cells[x..x + n].iter_mut().zip(bytes) {
                 *cell = Cell { cp: b as u32, ..pen }
@@ -395,6 +400,7 @@ impl Terminal {
             self.insert_cells(width)
         }
         let (x, y) = (self.cur.x, self.cur.y);
+        self.touch(y);
         self.split_wide(y, x, x + width);
         let cells = &mut self.lines[y].cells;
         if width == 2 {
@@ -447,6 +453,7 @@ impl Terminal {
         let first = text.chars().next().map_or(0, |c| c as u32);
         text.push(ch);
         let Some(id) = intern(&text) else { return true };
+        self.touch(y);
         self.lines[y].cells[x].cp = id;
 
         // VS16 pide presentación emoji; una bandera necesita dos columnas.
@@ -574,12 +581,16 @@ impl Terminal {
         }
         if !self.full_width() {
             self.selection = None;
+            self.displace(self.top);
             self.shift_region(self.top, n as isize);
             return;
         }
         let to_history = self.top == 0 && !self.is_alt;
         if !to_history || self.bottom != self.rows - 1 {
             self.selection = None
+        }
+        if !to_history {
+            self.displace(self.top)
         }
         let b = self.blank();
         for y in self.top..self.top + n {
@@ -595,6 +606,12 @@ impl Terminal {
             l.cells.fill(b);
         }
         self.lines[self.top..=self.bottom].rotate_left(n);
+        if to_history {
+            if self.bottom < self.rows - 1 {
+                self.rows_inserted(self.history.dropped + self.history.len() + self.bottom + 1 - n, n)
+            }
+            self.trim_cards()
+        }
     }
     pub(crate) fn scroll_down(&mut self, count: usize, start: usize) {
         let n = count.min(self.bottom - start + 1);
@@ -602,6 +619,7 @@ impl Terminal {
             return;
         }
         self.selection = None;
+        self.displace(start);
         if self.full_width() {
             let b = self.blank();
             self.lines[start..=self.bottom].rotate_right(n);
@@ -646,6 +664,7 @@ impl Terminal {
         let y = self.cur.y;
         let n = count.min(self.bottom - y + 1);
         self.selection = None;
+        self.displace(y);
         if self.full_width() {
             let b = self.blank();
             self.lines[y..=self.bottom].rotate_left(n);
@@ -670,6 +689,7 @@ impl Terminal {
         if a >= b {
             return;
         }
+        self.touch(y);
         self.split_wide(y, a, b);
         let c = self.blank();
         self.lines[y].cells[a..b].fill(c);
@@ -680,6 +700,9 @@ impl Terminal {
     pub(crate) fn erase_display(&mut self, mode: usize) {
         self.cur.pending_wrap = false;
         let (x, y, cols) = (self.cur.x, self.cur.y, self.cols);
+        if mode == 2 || (mode == 0 && (x, y) == (0, 0)) {
+            self.screen_cleared()
+        }
         match mode {
             0 => {
                 self.fill(y, x, cols);
@@ -724,6 +747,7 @@ impl Terminal {
         self.cur.pending_wrap = false;
         let (x, y, r) = (self.cur.x, self.cur.y, self.right);
         let n = count.min(r - x + 1);
+        self.touch(y);
         self.split_wide(y, x, r + 1);
         self.split_wide(y, r + 1 - n, r + 1);
         let b = self.blank();
@@ -738,6 +762,7 @@ impl Terminal {
         self.cur.pending_wrap = false;
         let (x, y, r) = (self.cur.x, self.cur.y, self.right);
         let n = count.min(r - x + 1);
+        self.touch(y);
         self.split_wide(y, x, r + 1);
         self.split_wide(y, x, x + n);
         let b = self.blank();
@@ -750,6 +775,7 @@ impl Terminal {
     pub fn clear_scrollback(&mut self) {
         self.selection = None;
         self.history.clear();
+        self.trim_cards();
         self.view_offset = 0
     }
     /// Borra historial y pantalla, conservando la línea del cursor.
@@ -766,7 +792,8 @@ impl Terminal {
         self.lines.rotate_left(first);
         let from = self.rows - first;
         self.reset_lines(from, first, Cell::default());
-        self.cur.y -= first
+        self.cur.y -= first;
+        self.keep_current_card(Some(first))
     }
 
     // --- Estado
@@ -838,6 +865,8 @@ impl Terminal {
         self.lines = blank_lines(self.cols, self.rows);
         self.other_lines = blank_lines(self.cols, self.rows);
         self.clear_scrollback();
+        self.screen_cleared();
+        self.keep_current_card(None);
         self.emit(Event::ColorsChanged)
     }
 
@@ -849,18 +878,22 @@ impl Terminal {
             return;
         }
         self.selection = None;
+        let points = self.card_points();
+        let moved;
         if self.is_alt {
             // El cursor de la principal vive en su cursor guardado (1049).
             let screen = std::mem::take(&mut self.other_lines);
-            let (l, c) = self.reflow(screen, self.other_saved.cursor, nc, nr);
+            let (l, c, p) = self.reflow(screen, self.other_saved.cursor, &points, nc, nr);
             self.other_lines = l;
             self.other_saved.cursor = c;
+            moved = p;
             self.crop(nc, nr)
         } else {
             let screen = std::mem::take(&mut self.lines);
-            let (l, c) = self.reflow(screen, self.cur, nc, nr);
+            let (l, c, p) = self.reflow(screen, self.cur, &points, nc, nr);
             self.lines = l;
             self.cur = c;
+            moved = p;
             self.other_lines = blank_lines(nc, nr)
         }
         let old = self.tabs.len();
@@ -868,6 +901,7 @@ impl Terminal {
         self.tabs.extend(default_tabs(old.min(nc), nc));
         self.cols = nc;
         self.rows = nr;
+        self.set_card_points(moved);
         (self.top, self.bottom, self.left, self.right) = (0, nr - 1, 0, nc - 1);
         self.saved.cursor.x = self.saved.cursor.x.min(nc - 1);
         self.saved.cursor.y = self.saved.cursor.y.min(nr - 1);
@@ -903,7 +937,10 @@ impl Terminal {
     }
 
     /// Recompone historial + pantalla al nuevo ancho uniendo las líneas con salto automático.
-    fn reflow(&mut self, screen: Vec<Line>, cursor: Cursor, nc: usize, nr: usize) -> (Vec<Line>, Cursor) {
+    /// Devuelve también dónde queda cada uno de `points`, que llegan ordenados.
+    fn reflow(
+        &mut self, screen: Vec<Line>, cursor: Cursor, points: &[GridPoint], nc: usize, nr: usize,
+    ) -> (Vec<Line>, Cursor, Vec<GridPoint>) {
         let hist = self.history.len();
         let cursor_row = hist + cursor.y.min(screen.len() - 1);
         let mut last = screen.len() - 1;
@@ -914,9 +951,13 @@ impl Terminal {
         let mut out: Vec<Line> = Vec::with_capacity(total);
         let (mut new_x, mut new_row, mut i) = (0, 0, 0);
         let mut logical: Vec<Cell> = Vec::new();
+        let first = self.history.dropped;
+        let mut moved: Vec<GridPoint> = Vec::with_capacity(points.len());
+        let mut offsets: Vec<usize> = Vec::new(); // de los puntos de esta línea lógica
         while i < total {
             // Une una línea lógica.
             logical.clear();
+            offsets.clear();
             let mut cursor_at = None;
             let mut wrapped = true;
             while wrapped && i < total {
@@ -929,14 +970,18 @@ impl Terminal {
                 if i == cursor_row {
                     cursor_at = Some(logical.len() + cursor.x + cursor.pending_wrap as usize)
                 }
+                while let Some(p) = points.get(moved.len() + offsets.len()).filter(|p| p.line <= first + i) {
+                    // Un punto no puede quedar antes que el anterior.
+                    offsets.push((logical.len() + p.col).max(offsets.last().copied().unwrap_or(0)))
+                }
                 logical.extend_from_slice(&l.cells[..n]);
                 i += 1
             }
-            if let Some(c) = cursor_at.filter(|c| logical.len() < *c) {
+            if let Some(c) = cursor_at.max(offsets.iter().copied().max()).filter(|c| logical.len() < *c) {
                 logical.resize(c, Cell::default())
             }
             // Reparte al nuevo ancho.
-            let mut p = 0;
+            let (mut p, mut placed) = (0, 0);
             loop {
                 let mut end = (p + nc).min(logical.len());
                 let mut row = logical[p..end].to_vec();
@@ -952,6 +997,10 @@ impl Terminal {
                     new_x = c - p;
                     new_row = out.len()
                 }
+                while let Some(c) = offsets.get(placed).filter(|c| **c < end || end == logical.len()) {
+                    moved.push(GridPoint::new(first + out.len(), c - p));
+                    placed += 1
+                }
                 p = end;
                 out.push(Line { cells: row, wrapped: p < logical.len() });
                 if p >= logical.len() {
@@ -959,6 +1008,9 @@ impl Terminal {
                 }
             }
         }
+        // Las filas vacías del final no se copian, pero pueden tener puntos.
+        let below = first + out.len();
+        moved.extend(points[moved.len()..].iter().map(|p| GridPoint::new(below + p.line - first - total, p.col.min(nc))));
         let pending_wrap = new_x >= nc;
         new_x = new_x.min(nc - 1);
 
@@ -974,6 +1026,6 @@ impl Terminal {
             l.pad(nc)
         }
         result.resize_with(nr, || Line::new(nc));
-        (result, Cursor { x: new_x, y: new_row - start, pending_wrap })
+        (result, Cursor { x: new_x, y: new_row - start, pending_wrap }, moved)
     }
 }

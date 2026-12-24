@@ -1,4 +1,5 @@
 //! Motor de antTerm, sin interfaz: emulador, PTY, configuración y Git.
+pub mod cards;
 pub mod cell;
 pub mod config;
 pub mod git;
@@ -13,6 +14,7 @@ mod unicode_tables;
 #[cfg(test)]
 mod tests;
 
+pub use cards::{Card, CardState};
 pub use cell::{Cell, Line};
 pub use config::{Config, KeyTrigger, Theme};
 pub use input::{Key, KeyAction, KeyInput, MouseKind};

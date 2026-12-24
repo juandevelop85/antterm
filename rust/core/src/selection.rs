@@ -2,7 +2,7 @@ use crate::cell::{widths, Line, SPACER, SPACER_HEAD};
 use crate::terminal::Terminal;
 
 /// Línea absoluta (estable aunque el historial avance) y columna.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GridPoint {
     pub line: usize,
     pub col: usize,
