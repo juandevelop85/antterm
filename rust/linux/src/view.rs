@@ -54,11 +54,23 @@ impl SessionHandler for Handler {
     }
 }
 
+/// Fila ya dibujada. Se guarda por su línea absoluta: al desplazarse, solo cambia de sitio.
 struct Row {
     key: RowKey,
     node: Option<gsk::RenderNode>,
     dirty: bool,
 }
+/// Lo que enseña el último fotograma.
+struct Shown {
+    view: Layout,
+    /// Alto de la rejilla en píxeles físicos.
+    area: i32,
+}
+/// Espera tras el último movimiento: puede venir la inercia, u otro paso de un ratón que no avisa de que termina.
+pub const SETTLE: Duration = Duration::from_millis(200);
+/// Dos clics más separados no cuentan como doble clic.
+pub const CLICKS: Duration = Duration::from_millis(400);
+
 #[derive(Clone, Copy)]
 struct Drag {
     anchor: GridPoint,
@@ -82,7 +94,8 @@ pub struct ViewImp {
     theme: RefCell<Option<Theme>>,
     font: RefCell<Option<Rc<FontSet>>>,
     font_size: Cell<f64>,
-    rows: RefCell<Vec<Row>>,
+    rows: RefCell<HashMap<usize, Row>>,
+    shown: RefCell<Option<Shown>>,
     style: RefCell<Option<Style>>,
     grid: Cell<(usize, usize)>,
     pub title: RefCell<String>,
@@ -90,7 +103,6 @@ pub struct ViewImp {
     started: Cell<Option<Instant>>,
     siblings: Cell<bool>,
     changing: Cell<bool>,
-    scroll_mark: Cell<Option<(usize, usize, usize)>>,
     blink: RefCell<Option<glib::SourceId>>,
     blink_on: Cell<bool>,
     focus_reported: Cell<bool>,
@@ -98,7 +110,7 @@ pub struct ViewImp {
     // Entrada
     im: OnceCell<gtk::IMMulticontext>,
     preedit: RefCell<String>,
-    im_area: Cell<Option<(usize, usize)>>,
+    im_area: Cell<Option<(i32, i32)>>,
     in_key: Cell<bool>,
     typed: RefCell<String>,
     pressed: RefCell<HashSet<u32>>,
@@ -108,7 +120,10 @@ pub struct ViewImp {
     drag: Cell<Option<Drag>>,
     last_click: Cell<Option<(Instant, (f64, f64), u32)>>,
     autoscroll: RefCell<Option<glib::SourceId>>,
-    scroll_rest: Cell<f64>,
+    line_rest: Cell<f64>,
+    pixel_rest: Cell<f64>,
+    settle: RefCell<Option<glib::SourceId>>,
+    glide: RefCell<Option<gtk::TickCallbackId>>,
     hover: Cell<u16>,
     // Búsqueda
     overlay: glib::WeakRef<gtk::Overlay>,
@@ -271,6 +286,8 @@ impl TerminalView {
         for s in [i.blink.take(), i.autoscroll.take()].into_iter().flatten() {
             s.remove()
         }
+        self.stop_glide();
+        self.stop_settle();
         VIEWS.with_borrow_mut(|m| m.remove(&i.id.get()));
         if let Some(s) = i.session.get() {
             if !i.exited.get() {
@@ -284,7 +301,7 @@ impl TerminalView {
     fn device_scale(&self) -> f64 {
         self.native().and_then(|n| n.surface()).map_or(self.scale_factor() as f64, |s| s.scale())
     }
-    fn font(&self) -> Rc<FontSet> {
+    pub fn font(&self) -> Rc<FontSet> {
         self.imp().font.borrow().clone().unwrap()
     }
     pub fn font_is_fixed(&self) -> bool {
@@ -293,8 +310,16 @@ impl TerminalView {
     fn update_font(&self) {
         let (i, c) = (self.imp(), self.config());
         let f = FontSet::new(self.create_pango_context(), &c.font_family, i.font_size.get(), self.device_scale(), c.cell_height_adjust);
+        let px = |v: f64| (v * f.scale).round() as i32;
+        self.session().with(|t| t.set_metrics(Metrics { cell: f.ch, header: f.ch + px(6.0), gap: px(8.0) }));
         i.font.replace(Some(Rc::new(f)));
         i.rows.borrow_mut().clear();
+        i.shown.replace(None);
+    }
+    /// Márgenes en píxeles físicos.
+    fn pad(&self) -> (i32, i32) {
+        let (c, s) = (self.config(), self.font().scale);
+        ((c.padding_x * s).round() as i32, (c.padding_y * s).round() as i32)
     }
     /// Tamaño necesario para una rejilla, en unidades lógicas.
     pub fn content_size(&self, cols: usize, rows: usize) -> (i32, i32) {
@@ -354,7 +379,7 @@ impl TerminalView {
 
     // --- Dibujo
 
-    fn draw(&self, snap: &gtk::Snapshot) {
+    pub fn draw(&self, snap: &gtk::Snapshot) {
         let i = self.imp();
         if (self.device_scale() - self.font().scale).abs() > 0.001 {
             let v = self.clone();
@@ -363,13 +388,13 @@ impl TerminalView {
         let (font, config) = (self.font(), self.config());
         let theme = i.theme.borrow().clone().unwrap();
         let focused = self.is_active();
-        let (mut rows, mut style) = (i.rows.borrow_mut(), i.style.borrow_mut());
+        let (mut rows, mut style, mut shown) = (i.rows.borrow_mut(), i.style.borrow_mut(), i.shown.borrow_mut());
         let preedit = i.preedit.borrow().clone();
         let mut hold = false;
-        // Con el cerrojo solo se copian las filas que cambiaron.
+        // Con el cerrojo solo se calcula la disposición y se copian las filas que cambiaron.
         self.session().with(|t| {
             // Salida sincronizada (modo 2026): se mantiene el fotograma anterior, como máximo un segundo.
-            if t.modes().sync_output && t.sync_started().is_some_and(|s| s.elapsed().as_secs() < 1) && rows.len() == t.rows() {
+            if t.modes().sync_output && t.sync_started().is_some_and(|s| s.elapsed().as_secs() < 1) && shown.as_ref().is_some_and(|s| s.area == t.rows() as i32 * font.ch) {
                 hold = true;
                 return;
             }
@@ -379,85 +404,110 @@ impl TerminalView {
                 colors: c.clone(), fg, bg, selection: (theme.selection_background, theme.selection_foreground),
                 bold_is_bright: config.bold_is_bright, hover: i.hover.get(),
             };
-            let all = style.as_ref() != Some(&new) || rows.len() != t.rows();
-            if all {
+            if style.as_ref() != Some(&new) {
                 *style = Some(new);
-                rows.clear();
-                rows.resize_with(t.rows(), || Row { key: RowKey::default(), node: None, dirty: true })
+                rows.clear()
             }
-            let top = t.view_top();
+            let (view, screen) = (t.layout(), t.first_abs() + t.scrollback_count());
             let hit = i.matches.borrow().get(i.match_index.get()).map(|m| Selection::new(m.start, m.end));
-            let cursor = (t.modes().cursor_visible && t.view_offset() == 0 && preedit.is_empty() && (i.blink_on.get() || !focused))
-                .then(|| (t.cursor_x(), if focused { CursorKind::Shape(t.cursor_style().0) } else { CursorKind::Hollow }));
-            for (y, r) in rows.iter_mut().enumerate() {
-                let Some(line) = t.line(top + y) else { continue };
-                let selection = t.selection.and_then(|s| s.columns(top + y, t.cols()));
-                let hit = hit.and_then(|s| s.columns(top + y, t.cols()));
-                let cursor = cursor.filter(|_| y == t.cursor_y());
-                let k = &mut r.key;
-                if k.cells != line.cells || (k.selection, k.hit, k.cursor) != (selection, hit, cursor) {
-                    k.cells.clone_from(&line.cells);
-                    (k.selection, k.hit, k.cursor) = (selection, hit, cursor);
-                    r.dirty = true
+            let cursor = view.cursor.filter(|_| t.modes().cursor_visible && preedit.is_empty() && (i.blink_on.get() || !focused))
+                .map(|c| (c.0 as usize, if focused { CursorKind::Shape(t.cursor_style().0) } else { CursorKind::Hollow }));
+            for r in &view.rows {
+                let Some(line) = t.line(r.line) else { continue };
+                let columns = |s: Option<Selection>| {
+                    let (a, b) = t.selected_columns(&s?, r.line)?;
+                    Some((a.saturating_sub(r.from), b.checked_sub(r.from)?))
+                };
+                let (selection, hit, cols) = (columns(t.selection), columns(hit), r.to.saturating_sub(r.from));
+                let cursor = cursor.filter(|_| r.line == screen + t.cursor_y());
+                let cells = &line.cells[r.from.min(line.cells.len())..];
+                let cells = &cells[..cols.min(cells.len())];
+                let row = rows.entry(r.line).or_insert_with(|| Row { key: RowKey::default(), node: None, dirty: true });
+                let k = &mut row.key;
+                if k.cells != cells || (k.cols, k.selection, k.hit, k.cursor) != (cols, selection, hit, cursor) {
+                    k.cells.clear();
+                    k.cells.extend_from_slice(cells);
+                    (k.cols, k.selection, k.hit, k.cursor) = (cols, selection, hit, cursor);
+                    row.dirty = true
                 }
             }
-            i.im_area.set(Some((t.cursor_x(), t.cursor_y())));
-            i.scroll_mark.set((t.view_offset() > 0).then(|| (t.view_offset(), t.scrollback_count(), t.rows())))
+            // Se guarda como mucho una pantalla de más por cada lado.
+            if let (Some(a), Some(b)) = (view.rows.first(), view.rows.last()) {
+                let near = a.line.saturating_sub(t.rows()).max(t.first_abs())..=b.line + t.rows();
+                rows.retain(|l, _| near.contains(l))
+            }
+            // Si se está leyendo el historial, donde quedará el cursor al volver abajo.
+            i.im_area.set(Some(view.cursor.unwrap_or_else(|| t.cursor_at_end())));
+            *shown = Some(Shown { view, area: t.rows() as i32 * font.ch })
         });
         if hold {
             let v = self.downgrade();
             glib::timeout_add_local_once(Duration::from_millis(20), move || v.upgrade().iter().for_each(|v| v.queue_draw()));
         }
-        let Some(style) = style.as_ref() else { return };
+        let (Some(style), Some(Shown { view, area })) = (style.as_ref(), shown.as_ref()) else { return };
         let (w, h) = (self.width() as f64, self.height() as f64);
         let (cw, ch) = font.cell();
         let cols = i.grid.get().0;
-        let snap_px = |v: f64| (v * font.scale).round() / font.scale;
-        let (px, py) = (snap_px(config.padding_x), snap_px(config.padding_y));
+        let unit = |v: i32| v as f64 / font.scale;
+        let (px, py) = (unit(self.pad().0), unit(self.pad().1));
         // Dónde deben salir las sugerencias del método de entrada.
         if let (true, Some((x, y)), Some(im)) = (focused, i.im_area.take(), i.im.get()) {
-            im.set_cursor_location(&gdk::Rectangle::new((px + x as f64 * cw) as i32, (py + y as f64 * ch) as i32, cw as i32, ch as i32))
+            im.set_cursor_location(&gdk::Rectangle::new((px + x as f64 * cw) as i32, (py + unit(y)) as i32, cw as i32, ch as i32))
         }
         snap.push_clip(&rect(0.0, 0.0, w, h));
         snap.append_color(&rgba(style.bg, config.background_opacity as f32), &rect(0.0, 0.0, w, h));
-        for (y, r) in rows.iter_mut().enumerate() {
+        // Solo se recorta el borde que corta una fila: en los demás, un glifo puede sobresalir un poco de su celda.
+        let (cut_top, cut_bottom) = (view.rows.first().is_some_and(|r| r.y < 0), view.rows.last().is_some_and(|r| r.y + font.ch > *area));
+        let (top, bottom) = (if cut_top { py } else { 0.0 }, if cut_bottom { py + unit(*area) } else { h });
+        if cut_top || cut_bottom {
+            snap.push_clip(&rect(0.0, top, w, bottom - top))
+        }
+        for spot in &view.rows {
+            let Some(r) = rows.get_mut(&spot.line) else { continue };
             if std::mem::take(&mut r.dirty) {
-                r.node = draw::row(&font, &r.key, style, cols)
+                r.node = draw::row(&font, &r.key, style)
             }
             if let Some(n) = &r.node {
                 snap.save();
-                snap.translate(&graphene::Point::new(px as f32, (py + y as f64 * ch) as f32));
+                snap.translate(&graphene::Point::new(px as f32, (py + unit(spot.y)) as f32));
                 snap.append_node(n);
                 snap.restore()
             }
         }
+        if cut_top || cut_bottom {
+            snap.pop()
+        }
         // Texto en composición (teclas muertas, métodos de entrada).
-        if !preedit.is_empty() && i.scroll_mark.get().is_none() {
+        if let (false, Some((x, y))) = (preedit.is_empty(), view.cursor) {
             let mut t = Terminal::new(cols.max(2), 1, 0);
             t.feed(preedit.as_bytes());
             let n = t.cursor_x().max(1);
-            let (x, y) = self.session().with(|t| (t.cursor_x(), t.cursor_y()));
             let mut cells = t.line(0).unwrap().cells[..n].to_vec();
             cells.iter_mut().for_each(|c| c.set_underline(1));
             snap.save();
-            snap.translate(&graphene::Point::new((px + x.min(cols - n.min(cols)) as f64 * cw) as f32, (py + y as f64 * ch) as f32));
+            snap.translate(&graphene::Point::new((px + (x as usize).min(cols - n.min(cols)) as f64 * cw) as f32, (py + unit(y)) as f32));
             snap.append_color(&rgba(style.bg, 1.0), &rect(0.0, 0.0, n as f64 * cw, ch));
-            if let Some(node) = draw::row(&font, &RowKey { cells, ..Default::default() }, style, n) {
+            if let Some(node) = draw::row(&font, &RowKey { cells, cols: n, ..Default::default() }, style) {
                 snap.append_node(node)
             }
             snap.restore()
         }
         // Posición en el historial.
-        if let Some((off, sb, vis)) = i.scroll_mark.get() {
-            let area = vis as f64 * ch;
-            let len = (area * vis as f64 / (sb + vis) as f64).max(ch);
-            let y = py + (area - len) * (sb - off) as f64 / sb.max(1) as f64;
+        if let Some((above, total)) = view.scroll {
+            let (visible, area) = (*area as f64, unit(*area));
+            let len = (area * visible / total as f64).max(ch);
+            let y = py + (area - len) * above as f64 / (total as f64 - visible).max(1.0);
             snap.append_color(&rgba(style.fg, 0.45), &rect(w - 7.0, y, 5.0, len))
         }
         if i.siblings.get() && !self.is_focus() && i.search.borrow().is_none() {
             snap.append_color(&rgba(style.bg, (1.0 - config.unfocused_split_opacity) as f32), &rect(0.0, 0.0, w, h))
         }
         snap.pop();
+    }
+
+    /// Olvida las filas dibujadas y dice cuántas había (prueba interna).
+    pub fn forget_rows(&self) -> usize {
+        std::mem::take(&mut *self.imp().rows.borrow_mut()).len()
     }
 
     /// Avisa (con freno) de que el título, el directorio o los archivos pueden haber cambiado.
@@ -569,7 +619,12 @@ impl TerminalView {
             if i.in_key.get() { i.typed.borrow_mut().push_str(s) } else { v.send_text(s) }
         }));
         im.connect_preedit_changed(glib::clone!(#[weak(rename_to = v)] self, move |im| {
-            v.imp().preedit.replace(im.preedit_string().0.into());
+            let text: String = im.preedit_string().0.into();
+            // Solo se ve al final, donde se escribe.
+            if !text.is_empty() {
+                v.session().with(|t| t.scroll_to_bottom())
+            }
+            v.imp().preedit.replace(text);
             v.queue_draw()
         }));
         im.connect_preedit_end(glib::clone!(#[weak(rename_to = v)] self, move |_| {
@@ -630,12 +685,21 @@ impl TerminalView {
         m.connect_leave(glib::clone!(#[weak(rename_to = v)] self, move |_| v.set_hover(0)));
         self.add_controller(m);
 
-        let s = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
+        let s = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL | gtk::EventControllerScrollFlags::KINETIC);
         s.connect_scroll(glib::clone!(#[weak(rename_to = v)] self, #[upgrade_or] glib::Propagation::Proceed, move |c, _, dy| {
-            let lines = if c.unit() == gdk::ScrollUnit::Wheel { dy * 3.0 } else { dy / v.font().cell().1 };
-            v.scroll(-lines, c.current_event_state());
+            v.scroll(dy, c.unit(), c.current_event_state());
+            // Solo un trackpad avisa de que se levantan los dedos.
+            if c.unit() == gdk::ScrollUnit::Surface && c.current_event_device().is_none_or(|d| d.source() != gdk::InputSource::Touchpad) {
+                v.follow_soon(SETTLE)
+            }
             glib::Propagation::Stop
         }));
+        s.connect_scroll_begin(glib::clone!(#[weak(rename_to = v)] self, move |_| {
+            v.stop_glide();
+            v.stop_settle() // con los dedos apoyados no vuelve: se mira al levantarlos
+        }));
+        s.connect_scroll_end(glib::clone!(#[weak(rename_to = v)] self, move |_| v.follow_soon(SETTLE)));
+        s.connect_decelerate(glib::clone!(#[weak(rename_to = v)] self, move |_, _, speed| v.glide(speed)));
         self.add_controller(s);
 
         let drop = gtk::DropTarget::new(glib::Type::INVALID, gdk::DragAction::COPY);
@@ -731,15 +795,38 @@ impl TerminalView {
 
     // --- Ratón
 
-    /// Celda y píxel físico dentro de la rejilla.
-    fn cell_at(&self, p: (f64, f64)) -> ((usize, usize), (usize, usize)) {
-        let (f, c, (cols, rows)) = (self.font(), self.config(), self.grid());
-        let (x, y) = (((p.0 - c.padding_x) * f.scale).max(0.0) as usize, ((p.1 - c.padding_y) * f.scale).max(0.0) as usize);
-        (((x / f.cw as usize).min(cols - 1), (y / f.ch as usize).min(rows - 1)), (x, y))
+    /// Columna dibujada y píxeles físicos desde la esquina de la rejilla; puede quedar fuera de ella.
+    fn place(&self, p: (f64, f64)) -> (usize, i32, i32) {
+        let (f, pad) = (self.font(), self.pad());
+        let (x, y) = ((p.0 * f.scale).floor() as i32 - pad.0, (p.1 * f.scale).floor() as i32 - pad.1);
+        ((x.max(0) / f.cw) as usize, x, y)
     }
-    fn point(&self, p: (f64, f64)) -> GridPoint {
-        let ((x, y), _) = self.cell_at(p);
-        self.session().with(|t| GridPoint::new(t.view_top() + y, x))
+    /// Celda más cercana, para seleccionar.
+    fn point(&self, t: &Terminal, p: (f64, f64)) -> GridPoint {
+        let (col, _, y) = self.place(p);
+        match t.hit(col, y) {
+            Hit::Cell(p) | Hit::Gap(p) => p,
+            // La primera fila bajo la cabecera o, si no se ve, la última de encima.
+            Hit::Header { card, col } => {
+                let l = t.layout();
+                let y = l.frames.iter().find(|f| f.card == card).and_then(|f| f.header).unwrap_or(0);
+                let row = l.rows.iter().find(|r| r.y > y).or(l.rows.last());
+                row.map_or(GridPoint::new(t.view_top(), 0), |r| GridPoint::new(r.line, (r.from + col).min(t.cols() - 1)))
+            }
+        }
+    }
+    /// Celda con texto bajo el puntero, para los enlaces.
+    fn cell_at(&self, t: &Terminal, p: (f64, f64)) -> Option<GridPoint> {
+        let (col, _, y) = self.place(p);
+        if let Hit::Cell(p) = t.hit(col, y) { Some(p) } else { None }
+    }
+    /// Celda y píxel de la pantalla del programa bajo el puntero. Las filas pueden estar dibujadas en otra altura.
+    fn screen_place(&self, t: &Terminal, p: (f64, f64)) -> ((usize, usize), (usize, usize)) {
+        let (f, (col, x, y)) = (self.font(), self.place(p));
+        let cell = t.screen_cell(col, y);
+        let (line, own) = (t.first_abs() + t.scrollback_count() + cell.1, cell.1 as i32 * f.ch);
+        let (from, top) = t.layout().rows.iter().find(|r| r.line == line).map_or((0, own), |r| (r.from as i32, r.y));
+        (cell, ((x + from * f.cw).max(0) as usize, (y + own - top).max(0) as usize))
     }
     /// Envía el evento al programa si pidió el ratón. Mayús lo reserva para seleccionar.
     fn report(&self, kind: MouseKind, button: u32, p: (f64, f64), s: gdk::ModifierType) -> bool {
@@ -748,24 +835,27 @@ impl TerminalView {
         if i.exited.get() || reserved {
             return false;
         }
-        let (cell, px) = self.cell_at(p);
-        let bytes = self.session().with(|t| {
-            (t.modes().mouse != MouseMode::Off && t.view_offset() == 0).then(|| t.encode_mouse(kind, button, mods_of(s), cell, px))
+        let sent = self.session().with(|t| {
+            if t.modes().mouse == MouseMode::Off || !t.at_bottom() {
+                return None;
+            }
+            let (cell, px) = self.screen_place(t, p);
+            Some((cell, t.encode_mouse(kind, button, mods_of(s), cell, px)))
         });
-        let Some(bytes) = bytes else { return false };
+        let Some((cell, bytes)) = sent else { return false };
         if kind == MouseKind::Motion && i.last_cell.replace(Some(cell)) == Some(cell) {
             return true;
         }
         self.session().write(bytes);
         true
     }
-    fn mouse_down(&self, button: u32, p: (f64, f64), s: gdk::ModifierType) {
+    pub fn mouse_down(&self, button: u32, p: (f64, f64), s: gdk::ModifierType) {
         let i = self.imp();
         self.grab_focus();
+        self.stop_glide();
         i.pointer.set(p);
-        let point = self.point(p);
         if button == 1 && s.contains(gdk::ModifierType::CONTROL_MASK) {
-            if let Some(u) = self.session().with(|t| t.url_at(point)) {
+            if let Some(u) = self.session().with(|t| t.url_at(self.cell_at(t, p)?)) {
                 return self.open_url(&u);
             }
         }
@@ -783,27 +873,29 @@ impl TerminalView {
             3 => self.context_menu(p),
             _ => {
                 let near = |o: (f64, f64)| (o.0 - p.0).abs() < 5.0 && (o.1 - p.1).abs() < 5.0;
-                let n = i.last_click.get().filter(|(t, o, _)| t.elapsed() < Duration::from_millis(400) && near(*o)).map_or(1, |c| c.2 % 3 + 1);
+                let n = i.last_click.get().filter(|(t, o, _)| t.elapsed() < CLICKS && near(*o)).map_or(1, |c| c.2 % 3 + 1);
                 i.last_click.set(Some((Instant::now(), p, n)));
-                let mut drag = Drag { anchor: point, origin: p, unit: n };
-                self.session().with(|t| {
+                let drag = self.session().with(|t| {
+                    let point = self.point(t, p);
+                    let mut drag = Drag { anchor: point, origin: p, unit: n };
                     if let (true, Some(sel)) = (s.contains(gdk::ModifierType::SHIFT_MASK), t.selection) {
                         drag.anchor = sel.anchor;
                         t.selection = Some(Selection::new(sel.anchor, point));
-                        return;
+                        return drag;
                     }
                     t.selection = match n {
                         2 => Some(t.word_selection(point)),
                         3 => Some(t.line_selection(point)),
                         _ => None,
-                    }
+                    };
+                    drag
                 });
                 i.drag.set(Some(drag));
                 self.queue_draw()
             }
         }
     }
-    fn mouse_dragged(&self, p: (f64, f64), s: gdk::ModifierType) {
+    pub fn mouse_dragged(&self, p: (f64, f64), s: gdk::ModifierType) {
         let i = self.imp();
         i.pointer.set(p);
         if let Some(b) = i.button.get() {
@@ -835,11 +927,12 @@ impl TerminalView {
     fn extend_selection(&self, rectangular: bool) {
         let i = self.imp();
         let Some(d) = i.drag.get() else { return };
-        let (at, p) = (i.pointer.get(), self.point(i.pointer.get()));
-        if d.unit == 1 && p == d.anchor && (at.0 - d.origin.0).abs() < self.font().cell().0 / 2.0 {
-            return;
-        }
+        let at = i.pointer.get();
         self.session().with(|t| {
+            let p = self.point(t, at);
+            if d.unit == 1 && p == d.anchor && (at.0 - d.origin.0).abs() < self.font().cell().0 / 2.0 {
+                return;
+            }
             t.selection = Some(if d.unit == 1 {
                 Selection { rectangular, ..Selection::new(d.anchor, p) }
             } else {
@@ -850,13 +943,30 @@ impl TerminalView {
         });
         self.queue_draw()
     }
-    fn mouse_up(&self, s: gdk::ModifierType) {
+    pub fn mouse_up(&self, s: gdk::ModifierType) {
         let i = self.imp();
+        let drag = i.drag.take();
+        if let Some(a) = i.autoscroll.take() {
+            a.remove()
+        }
+        let selected = drag.filter(|_| {
+            self.session().with(|t| {
+                if t.selection.is_some() {
+                    t.keep_view()
+                }
+                t.selection.is_some()
+            })
+        });
+        if drag.is_some() {
+            // Tras un clic puede venir otro en el mismo sitio: hasta entonces, el texto no se mueve.
+            let clicks = CLICKS.max(Duration::from_millis(self.settings().gtk_double_click_time().max(0) as u64));
+            self.follow_soon(if selected.is_some_and(|d| d.unit == 1) { SETTLE } else { clicks })
+        }
         if let Some(b) = i.button.get() {
             self.report(MouseKind::Release, b, i.pointer.get(), s);
             return i.button.set(None);
         }
-        if i.drag.take().is_some() {
+        if selected.is_some() {
             if let Some(text) = self.session().with(|t| t.selected_text()) {
                 // Como es habitual en Linux, lo seleccionado queda para el botón central.
                 self.primary_clipboard().set_text(&text);
@@ -870,8 +980,10 @@ impl TerminalView {
         if !s.contains(gdk::ModifierType::CONTROL_MASK) {
             return self.set_hover(0);
         }
-        let p = self.point(self.imp().pointer.get());
-        let (id, url) = self.session().with(|t| (t.line(p.line).and_then(|l| l.cells.get(p.col)).map_or(0, |c| c.link), t.url_at(p).is_some()));
+        let (id, url) = self.session().with(|t| {
+            let Some(p) = self.cell_at(t, self.imp().pointer.get()) else { return (0, false) };
+            (t.line(p.line).and_then(|l| l.cells.get(p.col)).map_or(0, |c| c.link), t.url_at(p).is_some())
+        });
         self.set_hover(id);
         if url {
             self.set_cursor_from_name(Some("pointer"))
@@ -892,30 +1004,128 @@ impl TerminalView {
             _ => self.display().beep(),
         }
     }
-    fn scroll(&self, lines: f64, s: gdk::ModifierType) {
-        let i = self.imp();
-        let total = i.scroll_rest.get() + lines;
-        let n = total as isize;
-        i.scroll_rest.set(total - n as f64);
-        if n == 0 {
-            return;
-        }
-        let (cell, px) = self.cell_at(i.pointer.get());
+    /// Un trackpad da píxeles y mueve la vista píxel a píxel; una rueda da pasos de tres filas. `dy > 0`, hacia abajo.
+    pub fn scroll(&self, dy: f64, unit: gdk::ScrollUnit, s: gdk::ModifierType) {
+        let (i, f, touch) = (self.imp(), self.font(), unit == gdk::ScrollUnit::Surface);
+        self.stop_glide();
         let bytes = self.session().with(|t| {
             let m = t.modes().clone();
-            if !matches!(m.mouse, MouseMode::Off | MouseMode::X10) && !s.contains(gdk::ModifierType::SHIFT_MASK) && t.view_offset() == 0 {
+            let reports = !matches!(m.mouse, MouseMode::Off | MouseMode::X10) && !s.contains(gdk::ModifierType::SHIFT_MASK) && t.at_bottom();
+            if touch && !reports && !t.is_alt() {
+                let n = whole(&i.pixel_rest, -dy * f.scale);
+                t.scroll_px(n);
+                return (n != 0).then(Vec::new);
+            }
+            let n = whole(&i.line_rest, if touch { -dy / f.cell().1 } else { -dy * 3.0 });
+            if n == 0 {
+                return None; // aún no llega a moverse
+            }
+            if reports {
+                let (cell, px) = self.screen_place(t, i.pointer.get());
                 let one = t.encode_mouse(MouseKind::Press, if n > 0 { 64 } else { 65 }, mods_of(s), cell, px);
-                return one.repeat(n.unsigned_abs().min(20));
+                return Some(one.repeat(n.unsigned_abs().min(20) as usize));
             }
             if t.is_alt() {
                 let one = t.encode(&KeyInput::new(if n > 0 { Key::Up } else { Key::Down }, 0));
-                return if m.alt_scroll { one.repeat(n.unsigned_abs().min(50)) } else { Vec::new() };
+                return Some(if m.alt_scroll { one.repeat(n.unsigned_abs().min(50) as usize) } else { Vec::new() });
             }
-            t.scroll_view(n);
-            Vec::new()
+            t.scroll_view(n as isize);
+            Some(Vec::new())
         });
-        self.session().write(bytes);
-        self.queue_draw()
+        if touch || bytes.is_some() {
+            self.stop_settle()
+        }
+        if let Some(b) = bytes {
+            self.session().write(b);
+            self.queue_draw()
+        }
+    }
+    fn stop_settle(&self) {
+        if let Some(s) = self.imp().settle.take() {
+            s.remove()
+        }
+    }
+    /// Un roce no puede dejar la vista a unos píxeles del final, sin cursor y sin seguir la salida.
+    pub fn follow_soon(&self, wait: Duration) {
+        self.stop_settle();
+        let v = self.downgrade();
+        let id = glib::timeout_add_local_once(wait, move || {
+            if let Some(v) = v.upgrade() {
+                v.imp().settle.take();
+                v.follow_if_close()
+            }
+        });
+        self.imp().settle.replace(Some(id));
+    }
+    fn follow_if_close(&self) {
+        // Con el botón pulsado, la vista no se mueve bajo el puntero: se vuelve a mirar al soltarlo.
+        if self.imp().drag.get().is_some() {
+            return;
+        }
+        let follow = self.session().with(|t| {
+            let follow = !t.at_bottom() && t.should_follow();
+            if follow {
+                t.scroll_to_bottom()
+            }
+            follow
+        });
+        if follow {
+            self.imp().pixel_rest.set(0.0);
+            self.queue_draw()
+        }
+    }
+    /// Quien corta la inercia puede dejar la vista a unos píxeles del final: siempre se vuelve a mirar.
+    fn stop_glide(&self) {
+        if let Some(g) = self.imp().glide.take() {
+            g.remove();
+            self.follow_soon(SETTLE)
+        }
+    }
+    /// Inercia. GTK da la velocidad al levantar los dedos (píxeles lógicos por segundo) y cada vista frena por su cuenta; se usa
+    /// la misma curva que en sus listas.
+    pub fn glide(&self, speed: f64) {
+        const FRICTION: f64 = 4.0;
+        const STILL: f64 = 10.0;
+        /// Filas que debe mover el propio gesto desde el final: GTK da velocidades muy altas a roces de 1 o 2 píxeles.
+        const MIN_FLICK: f64 = 0.5;
+        self.stop_glide();
+        // Un roce, o un gesto que ni con la inercia se alejaría una fila, no la lleva: vuelve al final.
+        let (up, row) = ((-speed / FRICTION * self.font().scale) as i64, self.font().ch as i64);
+        let still = self.session().with(|t| t.at_bottom() || t.touch_distance().is_some_and(|d| {
+            (d.abs() as f64) < MIN_FLICK * row as f64 || (d + up).abs() < row
+        }));
+        if still || speed.abs() < STILL {
+            return;
+        }
+        self.stop_settle();
+        let (start, done, left) = (Cell::new(None), Cell::new(0.0), Cell::new(None));
+        let id = self.add_tick_callback(move |v, clock| {
+            let i = v.imp();
+            let t0 = start.get().unwrap_or(clock.frame_time());
+            start.set(Some(t0));
+            let slow = (-FRICTION * (clock.frame_time() - t0) as f64 / 1e6).exp();
+            let to = speed / FRICTION * (1.0 - slow);
+            let n = whole(&i.pixel_rest, -(to - done.replace(to)) * v.font().scale);
+            let (moved, ended) = v.session().with(|t| {
+                let top = |t: &Terminal| t.layout().rows.first().map(|r| (r.line, r.y));
+                let from = top(t);
+                // Si otra cosa movió la vista (una tecla, una búsqueda), manda ella.
+                if left.get().is_some_and(|l| l != from) {
+                    return (true, false);
+                }
+                t.scroll_px(n);
+                left.set(Some(top(t)));
+                (false, t.at_bottom() || n != 0 && top(t) == from || speed.abs() * slow < STILL)
+            });
+            v.queue_draw();
+            if !moved && !ended {
+                return glib::ControlFlow::Continue;
+            }
+            i.glide.take();
+            if ended { v.follow_if_close() } else { v.follow_soon(SETTLE) }
+            glib::ControlFlow::Break
+        });
+        self.imp().glide.replace(Some(id));
     }
     fn context_menu(&self, p: (f64, f64)) {
         let m = gtk::PopoverMenu::from_model(Some(&ui::context_menu(&self.config())));
@@ -974,6 +1184,9 @@ impl TerminalView {
         let with = |f: &dyn Fn(&mut Terminal)| self.session().with(|t| f(t));
         let page = self.grid().1.saturating_sub(1).max(1) as isize;
         let step = arg.parse().unwrap_or(1.0);
+        if name.starts_with("scroll_") {
+            self.stop_glide()
+        }
         match name {
             "copy_to_clipboard" => {
                 if let Some(s) = self.session().with(|t| t.selected_text()) {
@@ -1092,12 +1305,19 @@ impl TerminalView {
             s.label.set_text(&text)
         }
         if let Some(m) = i.matches.borrow().get(at) {
+            self.stop_glide();
             self.session().with(|t| t.reveal(m.start.line))
         }
         self.queue_draw()
     }
 }
 
+/// Suma un movimiento y devuelve su parte entera; el resto queda para el siguiente.
+fn whole(rest: &Cell<f64>, delta: f64) -> i64 {
+    let total = rest.get() + delta;
+    rest.set(total.fract());
+    total as i64
+}
 fn quote_files(l: &gdk::FileList) -> String {
     l.files().iter().filter_map(|f| f.path()).map(|p| quote(&p.to_string_lossy())).collect::<Vec<_>>().join(" ")
 }

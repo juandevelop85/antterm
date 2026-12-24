@@ -117,6 +117,7 @@ pub struct Config {
     pub git_panel: String,
     pub git_panel_width: f64,
     pub git_pull_requests: bool,
+    pub command_cards: bool,
     pub command: Option<String>,
     pub working_directory: Option<String>,
     pub window_cols: usize,
@@ -129,7 +130,7 @@ const ACTIONS: &str = " new_window new_tab close_surface close_window close_tab 
 new_split goto_split resize_split equalize_splits toggle_split_zoom copy_to_clipboard paste_from_clipboard \
 select_all increase_font_size decrease_font_size reset_font_size clear_screen reset scroll_to_top \
 scroll_to_bottom scroll_page_up scroll_page_down start_search navigate_search toggle_fullscreen \
-toggle_git_panel open_config reload_config text quit unbind ";
+toggle_git_panel previous_command next_command open_config reload_config text quit unbind ";
 
 #[cfg(target_os = "macos")]
 const KEYS: &str = r"cmd+n=new_window|cmd+t=new_tab|cmd+w=close_surface|cmd+alt+w=close_tab|cmd+shift+w=close_window|cmd+q=quit
@@ -142,6 +143,7 @@ cmd+c=copy_to_clipboard|cmd+v=paste_from_clipboard|cmd+a=select_all|cmd+k=clear_
 cmd++=increase_font_size:1|cmd+==increase_font_size:1|cmd+-=decrease_font_size:1|cmd+0=reset_font_size
 cmd+home=scroll_to_top|cmd+end=scroll_to_bottom|cmd+pageup=scroll_page_up|cmd+pagedown=scroll_page_down
 cmd+f=start_search|cmd+g=navigate_search:next|cmd+shift+g=navigate_search:previous|cmd+alt+g=toggle_git_panel
+cmd+up=previous_command|cmd+down=next_command
 cmd+,=open_config|cmd+shift+,=reload_config|cmd+right=text:\x05|cmd+left=text:\x01|cmd+backspace=text:\x15";
 #[cfg(target_os = "macos")]
 const TAB_MOD: u8 = CMD;
@@ -157,6 +159,7 @@ ctrl+alt+0=equalize_splits|ctrl+shift+enter=toggle_split_zoom|f11=toggle_fullscr
 ctrl+shift+c=copy_to_clipboard|ctrl+shift+v=paste_from_clipboard|shift+insert=paste_from_clipboard|ctrl+shift+a=select_all|ctrl+shift+k=clear_screen
 ctrl++=increase_font_size:1|ctrl+==increase_font_size:1|ctrl+-=decrease_font_size:1|ctrl+0=reset_font_size
 shift+home=scroll_to_top|shift+end=scroll_to_bottom|shift+pageup=scroll_page_up|shift+pagedown=scroll_page_down
+ctrl+shift+up=previous_command|ctrl+shift+down=next_command
 ctrl+shift+f=start_search|ctrl+shift+g=toggle_git_panel|ctrl+,=open_config|ctrl+shift+,=reload_config";
 #[cfg(not(target_os = "macos"))]
 const TAB_MOD: u8 = ALT;
@@ -195,7 +198,7 @@ impl Default for Config {
             palette: BTreeMap::new(), cursor_style: CursorShape::Block, cursor_blink: true,
             padding_x: 8.0, padding_y: 6.0, cell_height_adjust: 0.0, background_opacity: 1.0, unfocused_split_opacity: 0.75,
             scrollback_lines: 10_000, option_as_alt: "false".into(), copy_on_select: false, confirm_close: true,
-            paste_protection: true, bold_is_bright: false, git_panel: "auto".into(), git_panel_width: 360.0, git_pull_requests: true,
+            paste_protection: true, bold_is_bright: false, git_panel: "auto".into(), git_panel_width: 360.0, git_pull_requests: true, command_cards: true,
             command: None, working_directory: None, window_cols: 100, window_rows: 30, keybinds: default_keybinds(), errors: Vec::new(),
         }
     }
@@ -341,6 +344,7 @@ impl Config {
             "git-panel" => choice(&mut self.git_panel, &["auto", "hidden"]),
             "git-panel-width" => range(&mut self.git_panel_width, d.git_panel_width, v, 280.0, 900.0),
             "git-pull-requests" => flag(&mut self.git_pull_requests, d.git_pull_requests),
+            "command-cards" => flag(&mut self.command_cards, d.command_cards),
             "command" => {
                 self.command = text(v);
                 Some(())

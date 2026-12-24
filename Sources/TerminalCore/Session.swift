@@ -15,6 +15,8 @@ public final class Session {
         public var directory: String? = nil
         public var environment: [String: String] = [:]
         public var cols = 80, rows = 24, scrollback = 10_000
+        /// Tarjetas de comandos. Solo sin `command` y si el shell es compatible.
+        public var cards = false
         public init() {}
     }
 
@@ -39,7 +41,7 @@ public final class Session {
         var w = Writer()
         w.bool(o.command != nil); if let c = o.command { w.strings(c) }
         w.opt(o.directory); w.pairs(Self.language.merging(o.environment) { $1 })
-        w.int(o.cols); w.int(o.rows); w.int(o.scrollback)
+        w.int(o.cols); w.int(o.rows); w.int(o.scrollback); w.bool(o.cards)
         var error: Int32 = 0
         guard let p = ant_session_open(w.data, w.data.count, &error) else { throw SessionError.spawn(error) }
         ptr = p; pid = ant_session_pid(p)

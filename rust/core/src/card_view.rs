@@ -1,6 +1,6 @@
 //! Lo que se enseña de cada tarjeta: cabecera en celdas, textos para copiar y acciones.
 use crate::cards::{is_empty, Card, CardState};
-use crate::cell::{indexed, intern, widths, Cell, FAINT, SPACER, WIDE_HEAD};
+use crate::cell::{indexed, intern, widths, Cell, Line, EOL_MARK, FAINT, SPACER, WIDE_HEAD};
 use crate::selection::{GridPoint, Selection};
 use crate::session::home;
 use crate::terminal::Terminal;
@@ -20,6 +20,8 @@ pub struct Button {
     pub action: CardAction,
     pub from: usize,
     pub to: usize,
+    /// Los que no se pueden usar conservan su sitio.
+    pub enabled: bool,
 }
 /// Una fila de `cols()` celdas.
 #[derive(Clone, Debug)]
@@ -31,6 +33,19 @@ pub struct Header {
 const SEPARATOR: &str = " · ";
 /// Columnas libres entre la parte izquierda y la derecha.
 const GAP: usize = 2;
+/// Botones que caben en `cols` columnas. No depende de nada más: si algo cambia bajo el ratón, no se mueven ni desaparecen.
+/// Siempre queda sitio para el resultado más largo, «Interrumpido», y sobra para una carpeta si las etiquetas son largas.
+fn slots(cols: usize) -> &'static [(CardAction, &'static str)] {
+    use CardAction::*;
+    const SHORT: [(CardAction, &str); 3] = [(CopyCommand, "Comando"), (CopyOutput, "Salida"), (Repeat, "Repetir")];
+    match cols {
+        69.. => &[(CopyCommand, "Copiar comando"), (CopyOutput, "Copiar salida"), (Repeat, "Repetir")],
+        41.. => &SHORT,
+        31.. => &SHORT[1..],
+        22.. => &SHORT[2..],
+        _ => &[],
+    }
+}
 
 /// Textos de la cabecera; vacíos si no hay nada que enseñar.
 struct Parts {
@@ -40,15 +55,21 @@ struct Parts {
     time: String,
     failed: bool,
 }
+impl Card {
+    /// Terminó mal: ni interrumpida ni suspendida.
+    pub fn failed(&self) -> bool {
+        self.status.is_some_and(|n| ![0, 130, 128 + libc::SIGTSTP].contains(&n))
+    }
+}
 impl Parts {
     /// `None` si la tarjeta no lleva cabecera.
     fn new(c: &Card, now: Instant) -> Option<Parts> {
         let time = match c.state {
             CardState::Running => c.started.map(|s| now.saturating_duration_since(s)).filter(|d| d.as_secs() > 0).map(running_text),
-            CardState::Done => c.duration.map(duration_text),
+            CardState::Done => c.duration.filter(|d| d.as_millis() >= 100).map(duration_text),
             _ => return None,
         };
-        let failed = c.status.is_some_and(|n| ![0, 130, 128 + libc::SIGTSTP].contains(&n));
+        let failed = c.failed();
         let result = match c.status {
             None | Some(0) => String::new(),
             Some(n) if failed => format!("Error {n}"),
@@ -152,76 +173,77 @@ fn short_len(v: &[Cell]) -> usize {
 }
 
 impl Terminal {
-    /// Cabecera de una tarjeta en marcha o terminada. Con `buttons`, también las acciones disponibles, si caben.
+    /// Cabecera de una tarjeta en marcha o terminada. Con `buttons`, también las acciones, pegadas a la derecha: tienen
+    /// preferencia sobre la carpeta, la rama y el tiempo, pero no sobre el resultado.
     pub fn card_header(&self, id: u32, buttons: bool, now: Instant) -> Option<Header> {
         let c = self.card(id)?;
         let p = Parts::new(c, now)?;
         let mut directory = cells(&p.directory, faint());
         let mut branch = cells(&p.branch, faint());
-        let joint = if directory.is_empty() || branch.is_empty() { 0 } else { SEPARATOR.chars().count() };
+        let separator = SEPARATOR.chars().count();
 
+        let (mut actions, mut found) = (Vec::new(), Vec::new());
+        for (action, label) in if buttons { slots(self.cols) } else { &[] } {
+            if !actions.is_empty() {
+                push(&mut actions, SEPARATOR, faint())
+            }
+            let from = actions.len();
+            push(&mut actions, label, faint());
+            found.push(Button { action: *action, from, to: actions.len(), enabled: self.is_available(c, *action) })
+        }
+        let buttons = !found.is_empty();
+        let start = self.cols - actions.len();
+        for b in &mut found {
+            (b.from, b.to) = (b.from + start, b.to + start)
+        }
+
+        // Lo que se le guarda a la izquierda, a costa del tiempo: el nombre de la carpeta.
+        let name = if buttons { short_len(&directory).min(20) } else { 0 };
         let style = if p.failed { Cell { fg: indexed(1), ..Cell::default() } } else { faint() };
-        let mut status = cells(&p.result, style);
-        if !status.is_empty() && !p.time.is_empty() {
-            push(&mut status, SEPARATOR, faint())
+        let mut right = cells(&p.result, style);
+        if !right.is_empty() && !p.time.is_empty() {
+            push(&mut right, SEPARATOR, faint())
         }
-        push(&mut status, &p.time, faint());
-        if status.len() > self.cols {
-            // Antes el resultado que el tiempo.
-            status = cells(if p.result.is_empty() { &p.time } else { &p.result }, style);
-            cut_end(&mut status, self.cols)
+        push(&mut right, &p.time, faint());
+        let free = if buttons { start - separator } else { self.cols };
+        if right.len() + if name > 0 { name + GAP } else { 0 } > free {
+            right = cells(if p.result.is_empty() && !buttons { &p.time } else { &p.result }, style);
+            cut_end(&mut right, free)
         }
-
-        let (mut right, mut found) = (Vec::new(), Vec::new());
-        if buttons {
-            for (action, label) in self.card_buttons(c) {
-                if !right.is_empty() {
-                    push(&mut right, SEPARATOR, faint())
-                }
-                let from = right.len();
-                push(&mut right, label, faint());
-                found.push(Button { action, from, to: right.len() })
-            }
-            if !right.is_empty() && !status.is_empty() {
-                push(&mut right, SEPARATOR, faint())
-            }
-            let left = short_len(&directory) + joint + branch.len();
-            if right.len() + status.len() + if left > 0 { left + GAP } else { 0 } > self.cols {
-                right.clear();
-                found.clear()
-            }
+        if buttons && !right.is_empty() {
+            push(&mut right, SEPARATOR, faint())
         }
-        right.append(&mut status);
+        right.append(&mut actions);
 
         let room = if right.is_empty() { self.cols } else { self.cols.saturating_sub(right.len() + GAP) };
-        cut_start(&mut directory, room.saturating_sub(joint + branch.len()));
+        let mut joint = if directory.is_empty() || branch.is_empty() { 0 } else { separator };
+        if buttons && joint > 0 && room < name + joint + branch.len().min(6) {
+            // De la rama no quedaría nada que leer.
+            branch.clear();
+            joint = 0
+        }
+        cut_start(&mut directory, room.saturating_sub(joint + branch.len()).max(name.min(room)));
         if !directory.is_empty() && joint > 0 {
             push(&mut directory, SEPARATOR, faint())
         }
         cut_end(&mut branch, room - directory.len());
         let mut cells = directory;
         cells.append(&mut branch);
-        let start = self.cols - right.len();
-        cells.resize(start, Cell::default());
+        cells.resize(self.cols - right.len(), Cell::default());
         cells.append(&mut right);
-        for b in &mut found {
-            (b.from, b.to) = (b.from + start, b.to + start)
-        }
         Some(Header { cells, buttons: found })
     }
-    fn card_buttons(&self, c: &Card) -> impl Iterator<Item = (CardAction, &'static str)> {
-        [
-            (CardAction::CopyCommand, "Copiar comando", known_command(c).is_some()),
-            (CardAction::CopyOutput, "Copiar salida", self.output_rows(c).is_some_and(|mut r| r.any(|y| self.line(y).is_some_and(|l| !is_empty(l))))),
-            (CardAction::Repeat, "Repetir", self.can_repeat(c.id)),
-        ]
-        .into_iter()
-        .filter(|b| b.2)
-        .map(|b| (b.0, b.1))
+    fn is_available(&self, c: &Card, action: CardAction) -> bool {
+        match action {
+            CardAction::CopyCommand => known_command(c).is_some(),
+            CardAction::CopyOutput => self.output_rows(c).is_some_and(|mut r| r.any(|y| self.line(y).is_some_and(has_output))),
+            CardAction::Repeat => self.can_repeat(c.id),
+            CardAction::CopyAll => self.card_text(c.id, action).is_some(),
+        }
     }
-    /// Filas de la salida. En la pantalla alternativa no se puede leer la principal.
+    /// Filas de la salida, si está entera. En la pantalla alternativa no se puede leer la principal.
     fn output_rows(&self, c: &Card) -> Option<Range<usize>> {
-        let from = c.output.filter(|_| !self.is_alt)?;
+        let from = c.output.filter(|_| !self.is_alt && !c.incomplete)?;
         let next = self.cards().rev().take_while(|n| n.id != c.id).last();
         Some(from..next.map_or(self.first_abs() + self.total_lines(), |n| n.start))
     }
@@ -231,13 +253,15 @@ impl Terminal {
         let command = || known_command(c).map(String::from);
         let output = || {
             let rows = self.output_rows(c).filter(|r| !r.is_empty())?;
-            let mut s = self.text_in(&Selection::new(GridPoint::new(rows.start, 0), GridPoint::new(rows.end - 1, self.cols - 1)));
+            let mut s = self.output_in(&Selection::new(GridPoint::new(rows.start, 0), GridPoint::new(rows.end - 1, self.cols - 1)));
             s.truncate(s.trim_end_matches(['\n', ' ']).len());
             Some(s).filter(|s| !s.is_empty())
         };
         match action {
             CardAction::CopyCommand | CardAction::Repeat => command(),
             CardAction::CopyOutput => output(),
+            // Solo con el comando parecería que no escribió nada.
+            CardAction::CopyAll if c.incomplete => None,
             CardAction::CopyAll => match (command(), output()) {
                 (Some(a), Some(b)) => Some(format!("{a}\n{b}")),
                 (a, b) => a.or(b),
@@ -292,6 +316,9 @@ impl Terminal {
         }
         out.join("\n")
     }
+}
+fn has_output(l: &Line) -> bool {
+    l.cells.iter().any(|c| c.cp != 0 && c.cp != 32 && !c.has(EOL_MARK))
 }
 fn known_command(c: &Card) -> Option<&str> {
     c.command.as_deref().filter(|s| !s.trim().is_empty())

@@ -1,5 +1,6 @@
 use crate::cards::Cards;
 use crate::cell::*;
+use crate::layout::{Anchor, Metrics};
 use crate::parser::ParserState;
 use crate::selection::{GridPoint, Selection};
 use crate::unicode_tables::{EMOJI, EMOJI_MODIFIER_BASE};
@@ -154,8 +155,9 @@ pub struct Terminal {
     pub(crate) link_index: HashMap<String, u16>,
     pub(crate) title_stack: Vec<String>,
 
-    /// Líneas que la vista está desplazada hacia arriba en el historial.
-    view_offset: usize,
+    pub(crate) metrics: Metrics,
+    /// `None` al final del todo.
+    pub(crate) view: Option<Anchor>,
     pub selection: Option<Selection>,
     sync_started: Option<Instant>,
     events: Vec<Event>,
@@ -206,7 +208,7 @@ impl Terminal {
             cursor_shape: CursorShape::Block, cursor_blink: true, default_shape: CursorShape::Block, default_blink: true,
             base_colors: ColorScheme::default(), colors: ColorScheme::default(),
             kitty_stack: vec![0], other_kitty_stack: vec![0], links: vec![String::new()], link_index: HashMap::new(),
-            title_stack: Vec::new(), view_offset: 0, selection: None, sync_started: None, events: Vec::new(), responses: Vec::new(),
+            title_stack: Vec::new(), metrics: Metrics::default(), view: None, selection: None, sync_started: None, events: Vec::new(), responses: Vec::new(),
             cell_pixels: (8, 16), state: ParserState::Ground, params: [0; 32], param_count: 0, param_is_sub: 0, prefix: 0,
             intermediate: 0, string: Vec::new(), string_overflow: false, string_dropped: false, utf8_need: 0, utf8_acc: 0, utf8_low: 0x80, utf8_high: 0xBF,
             widths: widths(),
@@ -244,7 +246,6 @@ impl Terminal {
     pub fn base_colors(&self) -> &ColorScheme { &self.base_colors }
     pub fn default_cursor(&self) -> (CursorShape, bool) { (self.default_shape, self.default_blink) }
     pub fn kitty_flags(&self) -> u32 { *self.kitty_stack.last().unwrap_or(&0) }
-    pub fn view_offset(&self) -> usize { self.view_offset }
     pub fn sync_started(&self) -> Option<Instant> { self.sync_started }
 
     pub fn set_base_colors(&mut self, c: ColorScheme) {
@@ -268,27 +269,10 @@ impl Terminal {
     pub fn total_lines(&self) -> usize {
         self.scrollback_count() + self.rows
     }
-    /// Línea absoluta de la primera fila visible.
-    pub fn view_top(&self) -> usize {
-        self.first_abs() + self.scrollback_count() - self.view_offset
-    }
     pub fn line(&self, abs: usize) -> Option<&Line> {
         let i = abs.checked_sub(self.first_abs())?;
         let sb = self.scrollback_count();
         if i < sb { Some(self.history.get(i)) } else { self.lines.get(i - sb) }
-    }
-    pub fn scroll_view(&mut self, delta: isize) {
-        self.view_offset = self.view_offset.saturating_add_signed(delta).min(self.scrollback_count())
-    }
-    pub fn scroll_to_bottom(&mut self) {
-        self.view_offset = 0
-    }
-    pub fn reveal(&mut self, abs: usize) {
-        let top = self.view_top();
-        if abs < top || abs >= top + self.rows {
-            self.view_offset =
-                (self.first_abs() + self.scrollback_count() + self.rows / 2).saturating_sub(abs).min(self.scrollback_count())
-        }
     }
     pub fn link(&self, id: u16) -> Option<&str> {
         if id == 0 { None } else { self.links.get(id as usize).map(|s| s.as_str()) }
@@ -600,9 +584,6 @@ impl Terminal {
             if to_history {
                 let m = if l.wrapped { l.cells.len() } else { l.content_count() };
                 self.history.push(&l.cells[..m], l.wrapped);
-                if self.view_offset > 0 {
-                    self.view_offset = (self.view_offset + 1).min(self.history.len())
-                }
             }
             l.wrapped = false;
             l.cells.fill(b);
@@ -610,7 +591,11 @@ impl Terminal {
         self.lines[self.top..=self.bottom].rotate_left(n);
         if to_history {
             if self.bottom < self.rows - 1 {
-                self.rows_inserted(self.history.dropped + self.history.len() + self.bottom + 1 - n, n)
+                let line = self.history.dropped + self.history.len() + self.bottom + 1 - n;
+                self.rows_inserted(line, n);
+                if let Some(a) = self.view.as_mut().filter(|a| a.line >= line) {
+                    a.line += n
+                }
             }
             self.trim_cards()
         }
@@ -778,7 +763,7 @@ impl Terminal {
         self.selection = None;
         self.history.clear();
         self.trim_cards();
-        self.view_offset = 0
+        self.view = None
     }
     /// Borra historial y pantalla, conservando la línea del cursor.
     pub fn clear_all(&mut self) {
@@ -824,7 +809,7 @@ impl Terminal {
             std::mem::swap(&mut self.kitty_stack, &mut self.other_kitty_stack);
             self.is_alt = alt;
             self.selection = None;
-            self.view_offset = 0
+            self.view = None
         }
         if clear {
             for y in 0..self.rows {
@@ -880,8 +865,16 @@ impl Terminal {
             return;
         }
         self.selection = None;
-        let points = self.card_points();
-        let moved;
+        let mut points = self.card_points();
+        // Con tarjetas, la posición de lectura sigue a su línea. Sin ellas se conserva la distancia al final, como siempre.
+        let offset = self.view_offset();
+        let anchor = self.view.filter(|_| self.cards_active()).map(|a| {
+            let line = a.line.max(self.first_abs());
+            let i = points.partition_point(|p| p.line < line);
+            points.insert(i, GridPoint::new(line, 0));
+            i
+        });
+        let mut moved;
         if self.is_alt {
             // El cursor de la principal vive en su cursor guardado (1049).
             let screen = std::mem::take(&mut self.other_lines);
@@ -903,11 +896,15 @@ impl Terminal {
         self.tabs.extend(default_tabs(old.min(nc), nc));
         self.cols = nc;
         self.rows = nr;
+        let line = anchor.map(|i| moved.remove(i).line);
         self.set_card_points(moved);
         (self.top, self.bottom, self.left, self.right) = (0, nr - 1, 0, nc - 1);
         self.saved.cursor.x = self.saved.cursor.x.min(nc - 1);
         self.saved.cursor.y = self.saved.cursor.y.min(nr - 1);
-        self.view_offset = self.view_offset.min(self.scrollback_count());
+        if let Some(a) = &mut self.view {
+            a.line = line.unwrap_or(self.history.dropped + self.history.len().saturating_sub(offset))
+        }
+        self.settle_view();
         if self.modes.in_band_resize {
             self.report_size()
         }

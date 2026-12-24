@@ -149,10 +149,11 @@ pub enum CursorKind {
     Shape(CursorShape),
     Hollow,
 }
-/// Todo lo que determina el aspecto de una fila.
+/// Todo lo que determina el aspecto de una fila. Las columnas se cuentan desde la primera que se ve.
 #[derive(Clone, Default, PartialEq)]
 pub struct RowKey {
     pub cells: Vec<Cell>,
+    pub cols: usize,
     pub selection: Option<(usize, usize)>,
     pub hit: Option<(usize, usize)>,
     pub cursor: Option<(usize, CursorKind)>,
@@ -187,8 +188,8 @@ impl Run {
     }
 }
 
-pub fn row(f: &FontSet, k: &RowKey, st: &Style, cols: usize) -> Option<gsk::RenderNode> {
-    let snap = gtk::Snapshot::new();
+pub fn row(f: &FontSet, k: &RowKey, st: &Style) -> Option<gsk::RenderNode> {
+    let (snap, cols) = (gtk::Snapshot::new(), k.cols);
     let (s, (cw, ch)) = (f.scale, f.cell());
     let resolve = |c: u32, d: u32| match c >> 24 {
         0 => d,

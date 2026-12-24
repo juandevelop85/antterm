@@ -216,6 +216,121 @@ private func hist(_ t: Terminal) -> [String] {
     }
 }
 
+/// Los valores son los de rust/core/src/tests/layout.rs.
+@Suite struct LayoutTests {
+    /// Cambia `<A>`, `<B>`, `<C:cmd>` y `<D:n>`, quizá con más campos, por la marca con la clave de prueba.
+    private static func marks(_ s: String) -> String {
+        s.replacing(#/<([A-D])(?::([^>]*))?>/#) { m in
+            let arg = m.output.2.map(String.init) ?? "", field = arg.isEmpty ? "" : ["C": ";cmd=", "D": ";e="][m.output.1, default: ";"] + arg
+            return "\(E)]133;\(m.output.1);k=clave\(field)\(E)\\"
+        }
+    }
+    fileprivate static func cards(_ c: Int, _ r: Int, _ s: String) -> Terminal {
+        let t = Terminal(cols: c, rows: r, scrollback: 100)
+        t.enableCards(key: "clave"); t.setCardsVisible(true); t.setMetrics(cell: 10, header: 14, gap: 6)
+        t.feed(marks(s))
+        return t
+    }
+    private func text(_ t: Terminal, _ r: RowSpot) -> String {
+        var l = t.line(abs: r.line)!
+        l.cells = Array(l.cells.prefix(r.to).dropFirst(r.from))
+        return Terminal.text(of: l)
+    }
+
+    @Test func disposicionClasica() {
+        let t = term(8, 5, (0..<20).map { "l\($0)\r\n" }.joined())
+        t.setMetrics(cell: 10, header: 14, gap: 6)
+        for (delta, offset) in [(0, 0), (3, 3), (100, 16), (-15, 1), (-1, 0)] {
+            t.scrollView(by: delta)
+            let l = t.layout()
+            #expect(t.viewOffset == offset && t.viewTopAbs == 16 - offset && t.atBottom == (offset == 0))
+            #expect(l.rows == (0..<5).map { RowSpot(line: 16 - offset + $0, y: $0 * 10, from: 0, to: 8) } && l.frames.isEmpty)
+            #expect(l.cursor?.x == (offset == 0 ? 0 : nil) && l.cursor?.y == (offset == 0 ? 40 : nil))
+            #expect(l.scroll?.above == (offset > 0 ? 160 - 10 * offset : nil) && l.scroll?.total == (offset > 0 ? 210 : nil))
+            #expect(t.hit(col: 3, y: 25) == .cell(GridPoint(line: 18 - offset, col: 3)) && t.hit(col: 99, y: 999) == .cell(GridPoint(line: 20 - offset, col: 7)))
+            #expect(t.hit(col: -5, y: -5) == .cell(GridPoint(line: 16 - offset, col: 0)))
+            #expect(t.screenCell(col: 3, y: 25) == (3, max(0, 2 - offset)))
+        }
+        // Media fila.
+        t.scroll(px: 4)
+        #expect(t.viewOffset == 1 && t.viewTopAbs == 15 && t.layout().rows[0].y == -6 && t.layout().rows.count == 6 && !t.atBottom)
+        t.scroll(px: .min)
+        #expect(t.atBottom)
+        t.scroll(px: .max)
+        #expect(t.viewOffset == 16)
+        t.scrollToBottom(); t.scroll(px: 9)
+        #expect(t.shouldFollow && !t.atBottom)
+        t.scroll(px: 1)
+        #expect(!t.shouldFollow)
+        // Sin tarjetas no hay nada que elegir ni que refrescar.
+        #expect(t.stepCard(from: nil, by: -1) == nil && t.nextTick == nil && t.cardHeader(1, buttons: true) == nil && t.accessibleText == t.screenText)
+    }
+    @Test func disposicionConTarjetas() throws {
+        let t = Self.cards(20, 20, "hola\r\n<A>~\r\n$ <B>uno\r\n<C:uno>1\r\n<D:0><A>~\r\n$ <B>dos\r\n<C:dos>2\r\n<D:3><A>~\r\n$ <B>x")
+        var l = t.layout()
+        #expect(l.rows.prefix(7).map { text(t, $0) } == ["hola", "uno", "1", "dos", "2", "~", "$ x"])
+        #expect(l.rows.prefix(7).map(\.y) == [0, 30, 40, 70, 80, 96, 106] && l.rows[1].from == 2)
+        #expect(l.cursor?.x == 3 && l.cursor?.y == 106 && l.scroll == nil)
+        try #require(l.frames.count == 3)
+        let id = l.frames.map(\.card)
+        #expect(l.frames == [
+            Frame(card: id[0], top: 16, bottom: 50, header: 16, state: .done, status: 0, failed: false, incomplete: false),
+            Frame(card: id[1], top: 56, bottom: 90, header: 56, state: .done, status: 3, failed: true, incomplete: false),
+            Frame(card: id[2], top: 96, bottom: 116, header: nil, state: .writing, status: nil, failed: false, incomplete: false),
+        ])
+        #expect(t.hit(col: 1, y: 35) == .cell(GridPoint(line: 2, col: 3)) && t.hit(col: 4, y: 29) == .header(card: id[0], col: 4))
+        #expect(t.hit(col: 4, y: 52) == .gap(GridPoint(line: 3, col: 4)) && t.screenCell(col: 1, y: 35) == (3, 2))
+        // En marcha.
+        t.feed(Self.marks("\r\n<C:x>")); l = t.layout()
+        #expect(l.frames[2] == Frame(card: id[2], top: 96, bottom: 130, header: 96, state: .running, status: nil, failed: false, incomplete: false))
+        #expect(l.cursor?.x == 0 && l.cursor?.y == 120)
+        let tick = try #require(t.nextTick)
+        #expect(tick > 0 && tick <= 1)
+        t.setCardsVisible(false)
+        #expect(t.layout().frames.isEmpty && t.nextTick == nil)
+    }
+    /// El prompt siguiente empezó en la última fila de la salida, así que queda sin tarjeta.
+    @Test func tarjetaIncompleta() {
+        let t = Self.cards(20, 9, "<A:l=1>$ <B>x\r\n<C:x>a\r\ny<D:3;l=1><A:l=1>$ <B>")
+        #expect(t.layout().frames.map(\.incomplete) == [true])
+    }
+    @Test func cabeceraYAcciones() throws {
+        let t = Self.cards(80, 9, "<A>$ <B>uno\r\n<C:uno>\(E)[1msalida\(E)[m\r\n<D:3><A>$ <B>dos\r\n<C:dos>2\r\n<D:0><A>$ <B>")
+        let id = t.layout().frames.map(\.card), h = try #require(t.cardHeader(id[0], buttons: true))
+        let string = h.cells.map(\.text).joined()
+        #expect(h.cells.count == 80 && string.hasSuffix("Error 3 · Copiar comando · Copiar salida · Repetir"))
+        #expect(h.buttons.map(\.action) == [.copyCommand, .copyOutput, .repeat])
+        #expect(h.buttons.map { h.cells[$0.from..<$0.to].map(\.text).joined() } == ["Copiar comando", "Copiar salida", "Repetir"])
+        // Color y atributos llegan con cada celda.
+        let e = h.cells[string.distance(from: string.startIndex, to: string.range(of: "Error")!.lowerBound)]
+        #expect(e.fg == PackedColor.indexed(1) && !e.flags.contains(.faint) && h.cells.last!.flags.contains(.faint))
+        #expect(h.buttons.allSatisfy(\.enabled) && t.cardHeader(id[1], buttons: true)?.buttons.map(\.to) == h.buttons.map(\.to))
+        #expect(t.cardHeader(id[0], buttons: false)?.buttons.isEmpty == true && t.cardHeader(id[2], buttons: true) == nil)
+        #expect(t.cardText(id[0], .copyCommand) == "uno" && t.cardText(id[0], .copyOutput) == "salida" && t.cardText(id[0], .copyAll) == "uno\nsalida")
+        #expect(t.cardText(id[1], .repeat) == "dos" && t.cardText(999, .copyAll) == nil && t.canRepeat(id[0]) && !t.canRepeat(id[2]))
+        #expect(t.stepCard(from: nil, by: -1) == id[1] && t.stepCard(from: id[1], by: -1) == id[0] && t.stepCard(from: id[1], by: 1) == nil)
+        #expect(t.accessibleText.contains("Error 3\nuno\nsalida"))
+        t.feed((0..<40).map { "\($0)\r\n" }.joined())
+        t.revealCard(id[0])
+        #expect(t.layout().frames.first?.card == id[0] && t.layout().frames.first?.top == 0 && !t.atBottom)
+        t.scrollToBottom(); #expect(t.atBottom)
+    }
+    /// Cada bloque se libera una vez: liberarlo dos veces cierra el proceso. Va en un proceso aparte para que la memoria de
+    /// las demás pruebas no cuente. Si solo se perdiera el bloque más pequeño, quedarían más de 100 kB.
+    @Test func bloquesLiberados() async {
+        await #expect(processExitsWith: .success) {
+            let t = LayoutTests.cards(200, 9, "<A>$ <B>uno\r\n<C:uno>1\r\n<D:3><A>$ <B>"), id = t.layout().frames[0].card
+            func inUse() -> Int { var s = malloc_statistics_t(); malloc_zone_statistics(nil, &s); return Int(s.size_in_use) }
+            func use(_ n: Int) { for _ in 0..<n { _ = (t.layout(), t.cardHeader(id, buttons: true), t.cardText(id, .copyAll), t.cardText(0, .copyAll), t.accessibleText) } }
+            use(100)
+            let before = inUse()
+            use(12_000)
+            let kept = inUse() - before
+            if kept > 100_000 { fatalError("quedan \(kept) bytes sin liberar") }
+        }
+    }
+}
+
 @Suite struct SelectionTests {
     @Test func copyJoinsWrappedAndTrims() {
         let t = term(5, 4, "abcdefg\r\nhi")
@@ -302,6 +417,11 @@ private func hist(_ t: Terminal) -> [String] {
     @Test func errorsAreReportedAndIgnored() {
         let c = Config.parse("font-size = grande\nfoo = 1\ntheme = nope\nkeybind = cmd+x=volar\nsin igual")
         #expect(c.errors.count == 5 && c.fontSize == Config().fontSize)
+    }
+    @Test func commandCards() {
+        let c = Config.parse("command-cards = false\nbold-is-bright = true\ngit-panel = hidden")
+        #expect(Config().commandCards && !c.commandCards && c.boldIsBright && c.gitPanel == "hidden")
+        #expect(Config().keybinds[KeyTrigger("cmd+up")!] == "previous_command" && Config().keybinds[KeyTrigger("cmd+down")!] == "next_command")
     }
     @Test func unescape() { #expect(Config.unescape(#"a\x05\n\\"#) == "a\u{05}\n\\") }
 }

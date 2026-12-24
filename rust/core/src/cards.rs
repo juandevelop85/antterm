@@ -1,5 +1,5 @@
 //! Tarjetas de comandos: tramos contiguos de la pantalla principal y su historial, marcados por el shell con OSC 133.
-use crate::cell::{Line, SPACER, SPACER_HEAD, WIDE_HEAD};
+use crate::cell::{Cell, Line, EOL_MARK, SPACER, SPACER_HEAD, WIDE_HEAD};
 use crate::parser::percent_decode;
 use crate::selection::GridPoint;
 use crate::terminal::Terminal;
@@ -35,8 +35,11 @@ pub struct Card {
     pub directory: String,
     pub branch: Option<String>,
     pub started: Option<Instant>,
+    /// `None` también si se cerró en un prompt sin marcas: no se sabe cuándo acabó.
     pub duration: Option<Duration>,
     pub status: Option<i32>,
+    /// Puede faltarle salida, porque el prompt siguiente empezó a mitad de fila o no llevaba marcas: no se copia.
+    pub incomplete: bool,
     /// Final de la primera línea del comando, siempre por encima de `output`; `None` si no coincide con lo escrito.
     pub(crate) command_end: Option<GridPoint>,
     /// Filas ocultas en medio: lo que sigue a `command_end` en su línea lógica (parte derecha del prompt).
@@ -44,6 +47,15 @@ pub struct Card {
     pub(crate) hidden: Range<usize>,
     /// El comando borró la pantalla entera.
     cleared: bool,
+    pub(crate) above: Above,
+}
+/// Cabeceras, separaciones y filas ocultas de todas las tarjetas anteriores, también las descartadas. Solo cambian las
+/// últimas tarjetas, así que basta con calcularlo al añadir cada una.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Above {
+    pub headers: usize,
+    pub gaps: usize,
+    pub hidden: usize,
 }
 impl Card {
     /// Primera fila visible: al ejecutar se oculta el prompt hasta la fila de B.
@@ -52,6 +64,34 @@ impl Card {
             Some(p) if self.state != Writing => input_row(p, cols),
             _ => self.prompt,
         }
+    }
+    pub(crate) fn framed(&self) -> bool {
+        self.state != Loose
+    }
+    pub(crate) fn headed(&self) -> bool {
+        matches!(self.state, Running | Done)
+    }
+    /// Filas ocultas de la tarjeta por encima de `line`, que está en ella o es la que la sigue.
+    pub(crate) fn hidden_before(&self, line: usize, cols: usize) -> usize {
+        line.min(self.first_shown(cols)).saturating_sub(self.start) + line.clamp(self.hidden.start, self.hidden.end) - self.hidden.start
+    }
+    fn hidden_rows(&self, cols: usize) -> usize {
+        self.hidden_before(usize::MAX, cols)
+    }
+    /// Pasa a empezar en `first` sin mover las tarjetas siguientes: las filas ocultas que pierde quedan contadas encima.
+    fn trim(&mut self, first: usize, cols: usize) {
+        let hidden = self.above.hidden + self.hidden_rows(cols);
+        self.start = first;
+        self.prompt = self.prompt.max(first);
+        self.input = self.input.filter(|p| p.line >= first);
+        self.output = self.output.map(|o| o.max(first));
+        if self.command_end.is_some_and(|p| p.line < first) {
+            // Las filas ocultas que queden pasan al principio de la tarjeta.
+            self.prompt = first.max(self.hidden.end);
+            self.command_end = None;
+            self.hidden = 0..0
+        }
+        self.above.hidden = hidden.saturating_sub(self.hidden_rows(cols))
     }
     /// Fija el final del comando y las filas ocultas que lo siguen, hasta `tail`.
     fn set_command_end(&mut self, end: Option<GridPoint>, tail: usize, cols: usize) {
@@ -85,6 +125,22 @@ pub(crate) struct Cards {
     broken: bool,
     /// Llegó D: el siguiente prompt empieza en una fila nueva.
     fresh_line: bool,
+    /// Fila en la que D llegó con el cursor al principio: lo que haya delante de A ya es del prompt.
+    clean_row: Option<usize>,
+    /// Fila del cursor al llegar D con un prompt sin ejecutar: lo escrito acaba por encima.
+    ended: Option<usize>,
+    /// Lo mismo, según el momento en que el shell dejó de leer: antes de que PROMPT_COMMAND escriba algo.
+    stopped: Option<usize>,
+    /// Este prompt no lleva tarjeta: quizá lo empezó a escribir PROMPT_COMMAND.
+    glued: bool,
+    /// Última fila en la que alguien empezó a leer (pegado entre corchetes) con la tarjeta en marcha.
+    reading: Option<usize>,
+    /// Esa lectura empezó a mitad de fila. En bash es la columna en la que empieza el prompt.
+    reading_mid_row: bool,
+    /// El shell usa el pegado entre corchetes en sus prompts.
+    brackets: bool,
+    /// Tarjeta que se cerró al ver el shell parado, por si después llega su código.
+    unsure: Option<u32>,
     /// Hay una B desde el último D.
     has_input: bool,
     next_id: u32,
@@ -93,17 +149,53 @@ pub(crate) struct Cards {
     /// Tarjetas cuya rama debe buscar la sesión.
     lookups: Vec<u32>,
     /// Vacía hasta `enable_cards`; después cubre todas las líneas de la pantalla principal.
-    list: VecDeque<Card>,
+    pub list: VecDeque<Card>,
     /// Escribir por encima de esta línea obliga a revisar la tarjeta actual.
     pub guard: usize,
 }
 impl Cards {
-    fn push(&mut self, state: CardState, start: usize, prompt: usize) {
+    fn push(&mut self, state: CardState, start: usize, prompt: usize, cols: usize) {
         self.next_id += 1;
-        self.list.push_back(Card {
+        let c = Card {
             id: self.next_id, state, start, prompt, input: None, output: None, command: None, directory: String::new(), branch: None,
-            started: None, duration: None, status: None, command_end: None, hidden: 0..0, cleared: false,
-        })
+            started: None, duration: None, status: None, incomplete: false, command_end: None, hidden: 0..0, cleared: false,
+            above: Above::default(),
+        };
+        self.put(c, cols)
+    }
+    /// Añade una tarjeta al final. La anterior ya no debe cambiar de alto.
+    fn put(&mut self, mut c: Card, cols: usize) {
+        c.above = self.list.len().checked_sub(1).map_or(Above::default(), |i| self.below(i, cols));
+        self.list.push_back(c)
+    }
+    /// Lo acumulado hasta el final de la tarjeta `i`.
+    fn below(&self, i: usize, cols: usize) -> Above {
+        let c = &self.list[i];
+        Above {
+            headers: c.above.headers + c.headed() as usize,
+            gaps: c.above.gaps + self.gap_above(i),
+            hidden: c.above.hidden + c.hidden_rows(cols),
+        }
+    }
+    /// 1 si hay que separar la tarjeta `i` de la anterior: un marco no puede quedar sobre el texto de al lado.
+    pub fn gap_above(&self, i: usize) -> usize {
+        (i > 0 && (self.list[i].framed() || self.list[i - 1].framed())) as usize
+    }
+    /// Quita la primera tarjeta sin mover las demás.
+    fn drop_first(&mut self) {
+        let gap = self.gap_above(1);
+        self.list.pop_front();
+        self.list[0].above.gaps += gap
+    }
+    /// Posición de la tarjeta de una línea. No puede estar vacía.
+    pub fn index(&self, line: usize) -> usize {
+        self.list.partition_point(|c| c.start <= line).saturating_sub(1)
+    }
+    /// El prompt siguiente se queda la última fila de la salida.
+    fn cut_output(&mut self) {
+        if let Some(c) = self.list.back_mut().filter(|c| matches!(c.state, Running | Done)) {
+            c.incomplete = true
+        }
     }
     fn update_guard(&mut self) {
         self.guard = self.list.back().map_or(0, |c| c.output.unwrap_or(c.prompt))
@@ -115,14 +207,23 @@ impl Terminal {
     pub fn enable_cards(&mut self, key: String) {
         self.cards.key = Some(key);
         (self.cards.broken, self.cards.has_input) = (false, false);
+        self.settle_view();
         if self.cards.list.is_empty() {
             let first = self.history.dropped;
-            self.cards.push(Loose, first, first);
+            self.cards.push(Loose, first, first, self.cols);
             self.cards.update_guard()
         }
     }
     pub fn set_cards_visible(&mut self, on: bool) {
-        self.cards.visible = on
+        if on != self.cards.visible {
+            self.cards.visible = on;
+            // Las cabeceras y separaciones aparecen o desaparecen: queda la misma fila arriba.
+            let cell = self.metrics.cell as i64;
+            if let Some(a) = &mut self.view {
+                a.dy = a.dy.clamp(0, cell - 1)
+            }
+            self.settle_view()
+        }
     }
     pub fn cards_active(&self) -> bool {
         self.cards.visible && self.cards.seen && !self.cards.broken && !self.is_alt
@@ -131,7 +232,9 @@ impl Terminal {
         self.cards.list.iter()
     }
     pub fn card(&self, id: u32) -> Option<&Card> {
-        self.cards.list.iter().rfind(|c| c.id == id)
+        // Los números crecen con la posición.
+        let i = self.cards.list.binary_search_by_key(&id, |c| c.id).ok()?;
+        self.cards.list.get(i)
     }
     pub(crate) fn card_mut(&mut self, id: u32) -> Option<&mut Card> {
         self.cards.list.iter_mut().rfind(|c| c.id == id)
@@ -203,6 +306,21 @@ impl Terminal {
             p = GridPoint::new(p.line + 1, 0)
         }
     }
+    /// Algunos temas acortan el prompt al ejecutar y lo redibujan sin marcas: busca dónde quedó el comando.
+    fn moved_input(&self, c: &Card, command: Option<&str>) -> Option<GridPoint> {
+        c.input?;
+        let mut probe = Card { command: Some(command?.split('\n').next()?.into()), ..c.clone() };
+        if probe.command.as_ref().is_some_and(|s| s.trim().is_empty()) || self.find_command_end(&probe).is_some() {
+            return None;
+        }
+        // El más cercano al cursor: el propio prompt puede contener el mismo texto.
+        let rows = (c.prompt..self.screen_top() + self.cur.y).rev();
+        let mut places = rows.flat_map(|y| (0..self.cols).map(move |x| GridPoint::new(y, x)));
+        places.find(|p| {
+            probe.input = Some(*p);
+            self.find_command_end(&probe).is_some()
+        })
+    }
     /// Posición del cursor; tras llenar la fila, la columna es `cols`.
     pub(crate) fn cursor_point(&self) -> GridPoint {
         GridPoint::new(self.screen_top() + self.cur.y, self.cur.x + self.cur.pending_wrap as usize)
@@ -252,6 +370,60 @@ impl Terminal {
         let unsure = tab || if after { !at_edge } else { at_edge && text.contains("  ") };
         (p.line + 1 == self.screen_top() + self.cur.y && !unsure && !text.trim().is_empty() && shown_as_typed(&text)).then_some(text)
     }
+    /// Texto de una línea lógica desde `p` hasta el primer hueco sin escribir, y la fila que la sigue.
+    fn typed_text(&self, p: GridPoint) -> (String, usize) {
+        let (mut row, mut from, mut text, mut gap) = (p.line, p.col, String::new(), false);
+        while let Some(l) = self.line(row) {
+            for c in l.cells.iter().skip(from).filter(|c| !c.has(SPACER | SPACER_HEAD)) {
+                gap |= c.cp == 0;
+                if !gap {
+                    c.push_text(&mut text)
+                }
+            }
+            (row, from) = (row + 1, 0);
+            if !l.wrapped {
+                break;
+            }
+        }
+        (text, row)
+    }
+    /// Lo que se ve desde `p` hasta el cursor es `command`. Si tiene varias líneas, el historial las une y la pantalla
+    /// enseña `ps2` delante de cada una.
+    fn typed_as(&self, mut p: GridPoint, command: &str, ps2: Option<&str>) -> bool {
+        let end = self.screen_top() + self.cur.y;
+        let (mut rest, mut first, mut joined) = (command, true, false);
+        loop {
+            let (text, next) = self.typed_text(p);
+            let Some(line) = (if first { Some(text.as_str()) } else { ps2.and_then(|s| text.strip_prefix(s)) }) else { return false };
+            if !first {
+                let separator = if joined { "" } else { ["; ", "\n", " "].into_iter().find(|s| rest.starts_with(s)).unwrap_or("") };
+                rest = &rest[separator.len()..]
+            }
+            // Una barra al final une las dos líneas y no se guarda.
+            let forms = [(line, false), (line.trim_end_matches(' '), false), (line.strip_suffix('\\').unwrap_or(line), true)];
+            let Some((after, cut)) = forms.into_iter().find_map(|(s, cut)| Some((rest.strip_prefix(s)?, cut))) else { return false };
+            if next >= end {
+                return next == end && !cut && after.trim_matches(' ').is_empty() && !command.trim().is_empty() && shown_as_typed(command);
+            }
+            // Cada línea acaba donde el historial pone un separador.
+            if !cut && !after.starts_with([';', '\n', ' ']) && !after.is_empty() {
+                return false;
+            }
+            (rest, first, joined, p) = (after, false, cut, GridPoint::new(next, 0))
+        }
+    }
+    /// Dónde se ve `command`, que puede no ser lo que se ejecutó: en B, o debajo si el shell enseña lo que resulta de `!!`.
+    fn verified_input(&self, c: &Card, command: &str, ps2: Option<&str>) -> Option<GridPoint> {
+        let input = c.input?;
+        let first = input_row(input, self.cols);
+        let start = GridPoint::new(first, if first == input.line { input.col } else { 0 });
+        if self.typed_as(start, command, ps2) {
+            return c.input;
+        }
+        let (text, next) = self.typed_text(start);
+        let expanded = GridPoint::new(next, 0);
+        ((text.contains('!') || text.starts_with('^')) && self.typed_as(expanded, command, None)).then_some(expanded)
+    }
     /// El shell terminó: para el tiempo de la tarjeta en marcha.
     pub fn finish_cards(&mut self) {
         if let Some(c) = self.cards.list.back_mut().filter(|c| c.state == Running) {
@@ -261,10 +433,13 @@ impl Terminal {
 
     // --- Marcas
 
-    /// `A|B|C|D ; k=clave [; cmd=texto] [; url=texto] [; e=código]`. `dropped`: a la marca le faltan controles.
+    /// `A|B|C|D|N|L ; k=clave [; v=1] [; p=texto] [; cmd=texto] [; url=texto] [; e=código] [; l=1] [; m=texto]`.
+    /// `v=1`: el shell no sabe si ese es el comando ejecutado. `p`: prompt de continuación. `l=1`: PROMPT_COMMAND pudo
+    /// escribir algo justo antes. `m`: lo que zsh escribe tras una salida sin salto final. `dropped`: a la marca le
+    /// faltan controles.
     pub(crate) fn shell_mark(&mut self, arg: &str, dropped: bool) {
         let (kind, mut rest) = arg.split_once(';').unwrap_or((arg, ""));
-        let (mut key, mut command, mut status) = (None, None, None);
+        let (mut key, mut command, mut status, mut ps2, mut eol, mut verify, mut late) = (None, None, None, None, None, false, false);
         while !rest.is_empty() {
             // El texto del comando va siempre al final y puede contener `;`.
             if let Some(v) = rest.strip_prefix("cmd=") {
@@ -279,6 +454,10 @@ impl Terminal {
             match field.split_once('=') {
                 Some(("k", v)) => key = Some(v),
                 Some(("e", v)) => status = v.parse().ok(),
+                Some(("v", v)) => verify = v == "1",
+                Some(("l", v)) => late = v == "1",
+                Some(("p", v)) => ps2 = Some(v),
+                Some(("m", v)) => eol = Some(v),
                 _ => {}
             }
             rest = next
@@ -288,20 +467,47 @@ impl Terminal {
         }
         match kind {
             "A" => {
-                if std::mem::take(&mut self.cards.fresh_line) && (self.cur.x > 0 || self.cur.pending_wrap) {
+                let clean = self.cards.clean_row.take() == Some(self.screen_top() + self.cur.y);
+                if std::mem::take(&mut self.cards.fresh_line) && !clean && (self.cur.x > 0 || self.cur.pending_wrap) {
                     // La salida no acabó en salto de línea: su última fila no es del prompt.
                     (self.cur.x, self.cur.pending_wrap) = (0, false);
                     self.index()
                 }
-                self.prompt_mark()
+                // Lo que hay en la fila puede ser del prompt o de una salida sin salto final: se deja como está, sin tarjeta.
+                let glued = late && (self.cur.x > 0 || self.cur.pending_wrap);
+                if glued {
+                    self.cards.cut_output()
+                }
+                let seen = self.cards.seen;
+                self.prompt_mark();
+                self.cards.glued = glued;
+                if let Some(c) = self.cards.list.back_mut().filter(|_| glued) {
+                    c.state = Loose;
+                    self.cards.seen = seen
+                }
             }
+            "B" | "C" if self.cards.glued => {}
             "B" => self.input_mark(),
             "C" => {
                 // Un byte que no es UTF-8 llega aquí como U+FFFD: ese comando no se puede repetir igual.
                 let exact = |s: &String| !dropped && !s.contains('\u{FFFD}');
-                self.run_mark(command.map(|s| Some(s).filter(exact)))
+                self.run_mark(command.map(|s| Some(s).filter(exact)), verify, ps2)
             }
-            "D" => self.done_mark(status),
+            "D" => {
+                if let Some(s) = eol.filter(|_| self.is_running()) {
+                    self.find_eol_mark(&percent_decode(s))
+                }
+                self.done_mark(status, late)
+            }
+            // El shell avisa de que ya empezó a escribir el prompt.
+            "N" => {
+                self.cards.fresh_line = false;
+                if self.cards.reading_mid_row {
+                    self.cards.cut_output()
+                }
+            }
+            // El prompt salió sin marcas: lo escrito en él no es de la tarjeta anterior.
+            "L" => self.end_current(true),
             _ => {}
         }
         self.cards.update_guard()
@@ -309,12 +515,16 @@ impl Terminal {
     fn prompt_mark(&mut self) {
         self.cards.seen = true;
         let (y, cols) = (self.screen_top() + self.cur.y, self.cols);
+        // Sin D, lo escrito llega como mucho hasta este prompt.
+        let ended = self.cards.ended.take().unwrap_or(y);
+        (self.cards.stopped, self.cards.reading, self.cards.unsure) = (None, None, None);
+        self.cards.reading_mid_row = false;
         let Some(mut c) = self.cards.list.pop_back() else { return };
         let mut start = y;
         match c.state {
             Writing if y <= c.prompt => {
                 // El shell redibujó el mismo prompt.
-                self.cards.list.push_back(c);
+                self.cards.put(c, self.cols);
                 self.claim(y);
                 return;
             }
@@ -329,7 +539,7 @@ impl Terminal {
                     // Con filas de más, el texto pegado al prompt puede ser de un proceso en segundo plano.
                     let col = if first == p.line { p.col } else { 0 };
                     let glued = self.line(first).and_then(|l| l.cells.get(col)).is_some_and(|c| c.cp != 0 && c.cp != 32);
-                    if y <= end + 1 || !glued {
+                    if ended <= end + 1 || !glued {
                         c.input = None;
                         c.prompt = end + 1
                     }
@@ -347,23 +557,27 @@ impl Terminal {
                         c.prompt = a
                     }
                     start = b.unwrap_or(a) + 1;
-                    self.cards.list.push_back(c)
+                    self.cards.put(c, self.cols)
                 }
                 _ => start = c.start,
             }
         } else {
-            self.cards.list.push_back(c)
+            self.cards.put(c, self.cols)
         }
         let start = self.cut_cards(start);
         self.unwrap_above(y);
-        self.cards.push(Writing, start, y);
+        self.cards.push(Writing, start, y, self.cols);
         // Con el prompt y no al ejecutar: el propio comando puede cambiar la rama.
         self.request_branch()
     }
     fn input_mark(&mut self) {
         let p = self.cursor_point();
         if self.cards.list.back().is_some_and(|c| c.state != Writing || p.line < c.prompt) {
-            self.prompt_mark() // falta A
+            // Falta A: el prompt lleva algo delante.
+            if self.cards.reading_mid_row {
+                self.cards.cut_output()
+            }
+            self.prompt_mark()
         }
         (self.cards.has_input, self.cards.fresh_line) = (true, false);
         if let Some(c) = self.cards.list.back_mut() {
@@ -371,19 +585,35 @@ impl Terminal {
         }
     }
     /// `command`: `None` si la marca no lo trae; `Some(None)` si lo trae pero no se puede reproducir.
-    fn run_mark(&mut self, command: Option<Option<String>>) {
+    /// Con `verify` solo vale si coincide con lo que se ve.
+    fn run_mark(&mut self, command: Option<Option<String>>, verify: bool, ps2: Option<&str>) {
+        if !verify && self.is_running() && self.cards.reading.is_some() {
+            // Hubo un prompt sin marcas en medio. bash, el de `verify`, avisa antes con D.
+            self.end_current(true)
+        }
         if !self.cards.has_input {
             self.cards.broken = true;
-            return;
+            return self.end_current(true);
         }
         let (y, cols) = (self.screen_top() + self.cur.y, self.cols);
         let Some(mut c) = self.cards.list.pop_back() else { return };
         if c.state != Writing {
-            return self.cards.list.push_back(c);
+            if c.state == Running {
+                // Varias órdenes pegadas, sin prompt en medio: la salida ya no es de una sola.
+                c.command = None
+            }
+            return self.cards.put(c, self.cols);
         }
         c.state = Running;
+        (self.cards.brackets, self.cards.reading, self.cards.reading_mid_row) = (self.cards.stopped.is_some(), None, false);
+        let text = command.as_ref().and_then(|s| s.as_deref());
+        let found = if verify { text.and_then(|s| self.verified_input(&c, s, ps2)) } else { self.moved_input(&c, text) };
+        c.input = found.or(c.input).filter(|p| input_row(*p, cols) < y);
         c.output = Some(y.max(c.first_shown(cols)));
-        c.command = command.unwrap_or_else(|| self.read_command(&c));
+        c.command = match command {
+            Some(s) if !verify || found.is_some() => s,
+            _ => self.read_command(&c),
+        };
         c.started = Some(Instant::now());
         let end = self.find_command_end(&c);
         let mut tail = end.map_or(0, |p| p.line);
@@ -392,14 +622,80 @@ impl Terminal {
         }
         c.set_command_end(end, tail + 1, cols);
         let moved = c.directory != self.cards.directory;
-        self.cards.list.push_back(c);
+        self.cards.put(c, self.cols);
         if moved {
             self.request_branch()
         }
     }
-    fn done_mark(&mut self, status: Option<i32>) {
-        (self.cards.has_input, self.cards.fresh_line) = (false, true);
-        let Some(c) = self.cards.list.back_mut().filter(|c| c.state == Running) else { return };
+    /// El shell desactiva el pegado entre corchetes al dejar de leer: tras el salto de línea si se aceptó lo escrito,
+    /// y antes, detrás de `^C`, si se canceló.
+    pub(crate) fn input_stopped(&mut self) {
+        if self.is_alt || self.cards.list.back().is_none_or(|c| c.state != Writing) {
+            return;
+        }
+        let end = self.screen_top() + self.cur.y + (self.cur.x > 0) as usize;
+        self.cards.stopped = self.cards.stopped.max(Some(end))
+    }
+    /// Lo contrario: empieza a leer el shell, o un programa.
+    pub(crate) fn input_started(&mut self) {
+        if !self.is_alt && self.is_running() {
+            self.cards.reading = Some(self.screen_top() + self.cur.y);
+            self.cards.reading_mid_row = self.cur.x > 0 || self.cur.pending_wrap
+        }
+    }
+    pub(crate) fn is_running(&self) -> bool {
+        self.cards.list.back().is_some_and(|c| c.state == Running)
+    }
+    /// El shell espera órdenes y nadie avisó del final: cambió su prompt y se perdieron las marcas.
+    pub(crate) fn shell_idle(&mut self) -> bool {
+        let known = !self.cards.brackets || self.cards.reading.is_some() && self.modes.bracketed_paste;
+        if self.is_alt || !self.is_running() || !known {
+            return false;
+        }
+        self.cards.unsure = self.cards.list.back().map(|c| c.id);
+        self.end_current(false);
+        self.cards.update_guard();
+        self.settle_view();
+        true
+    }
+    /// Acaba la tarjeta actual en el prompt sin marcas; lo que sigue queda suelto. Si no se sabe dónde está, es la línea
+    /// del cursor o, si ya se aceptó lo escrito, la de encima.
+    fn end_current(&mut self, accepted: bool) {
+        let mut y = self.screen_top() + self.cur.y;
+        let from = self.cards.list.back().and_then(|c| c.output).unwrap_or(0);
+        if let Some(row) = self.cards.reading.take() {
+            y = row.min(self.screen_top() + self.rows - 1).max(from)
+        } else {
+            if accepted && y > from {
+                y -= 1
+            }
+            while y > from && self.wraps(y - 1) {
+                y -= 1
+            }
+        }
+        let Some(c) = self.cards.list.back_mut().filter(|c| matches!(c.state, Running | Done)) else { return };
+        if c.state == Running {
+            c.finish(None)
+        }
+        (c.incomplete, c.duration) = (true, None);
+        let start = self.cut_cards(y);
+        self.cards.has_input = false;
+        self.cards.push(Loose, start, y, self.cols)
+    }
+    fn done_mark(&mut self, status: Option<i32>, late: bool) {
+        (self.cards.has_input, self.cards.fresh_line, self.cards.glued) = (false, !late, false);
+        if let Some(c) = self.cards.unsure.take().and_then(|id| self.card_mut(id)) {
+            c.status = status
+        }
+        let y = self.screen_top() + self.cur.y;
+        self.cards.clean_row = (self.cur.x == 0).then_some(y);
+        let Some(c) = self.cards.list.back_mut() else { return };
+        if c.state == Writing {
+            self.cards.ended = self.cards.stopped.filter(|_| late).or(Some(y))
+        }
+        if c.state != Running {
+            return;
+        }
         c.finish(status);
         if !c.cleared {
             return;
@@ -409,7 +705,37 @@ impl Terminal {
         if rows.all(|y| self.line(y).is_none_or(is_empty)) {
             // Sus filas quedan sueltas hasta que las tome el siguiente prompt.
             self.cards.list.pop_back();
-            self.cards.push(Loose, start, prompt)
+            self.cards.push(Loose, start, prompt, self.cols)
+        }
+    }
+
+    /// Tras la salida, zsh escribe su marca, espacios hasta dar una vuelta completa, `\r`, tantos espacios como ocupa la
+    /// marca y `\r`. Los que caen en la segunda fila dicen en qué columna está. Si algo no encaja, no se toca.
+    fn find_eol_mark(&mut self, mark: &str) {
+        let (top, cols) = (self.screen_top(), self.cols);
+        let from = self.cards.list.back().and_then(|c| c.output).unwrap_or(top);
+        // Un `precmd` pudo saltar líneas después.
+        let written = |y: &usize| self.line(*y).is_some_and(|l| l.cells.first().is_some_and(|c| c.cp != 0));
+        let Some(below) = (from + 1..=top + self.cur.y).rev().find(written).filter(|_| self.cur.x == 0) else { return };
+        let Some(row) = self.line(below - 1).filter(|l| l.wrapped) else { return };
+        let mut drawn = Terminal::new(cols, 2, 0);
+        drawn.feed(mark.as_bytes());
+        let (width, mark) = (drawn.cur.x, &drawn.lines[0].cells);
+        // Si la salida ya acababa en salto de línea, los espacios llenan la fila y borran la marca.
+        let spaces = self.line(below).map_or(cols, |l| l.cells.iter().take_while(|c| c.cp == 32).count());
+        if drawn.cur.y > 0 || width == 0 || spaces < width || spaces >= cols {
+            return;
+        }
+        let same = |a: &Cell, b: &Cell| a.cp == b.cp && a.flags & b.flags == b.flags;
+        let fits = |x: &usize| {
+            let (seen, rest) = row.cells[*x..].split_at(width.min(cols - x));
+            seen.iter().zip(mark).all(|(a, b)| same(a, b)) && rest.iter().all(|c| c.cp == 32)
+        };
+        // Con menos columnas de salida que de marca, los espacios no bastan.
+        let mut places = (if spaces > width { spaces } else { 1 }..=spaces).filter(fits);
+        if let (Some(x), None) = (places.next(), places.next()) {
+            let row = self.main_line_mut(below - 1 - self.history.dropped);
+            row.cells[x..(x + width).min(cols)].iter_mut().for_each(|c| c.flags |= EOL_MARK)
         }
     }
 
@@ -449,7 +775,7 @@ impl Terminal {
         c.command_end = None;
         c.hidden = 0..0;
         c.output = c.output.map(|o| o.min(line));
-        self.cards.list.push_back(c);
+        self.cards.put(c, self.cols);
         self.cards.update_guard()
     }
     /// Quita las filas desde `line` a las tarjetas guardadas. Devuelve dónde empieza la siguiente, que
@@ -460,7 +786,7 @@ impl Terminal {
             if c.first_shown(self.cols) < line {
                 let mut c = Card { output: c.output.map(|o| o.min(line)), ..c };
                 c.set_command_end(c.command_end, c.hidden.end, self.cols);
-                self.cards.list.push_back(c);
+                self.cards.put(c, self.cols);
                 break;
             }
             start = start.min(c.start)
@@ -471,11 +797,14 @@ impl Terminal {
     /// El texto de una tarjeta no continúa en la siguiente al cambiar el ancho.
     fn unwrap_above(&mut self, line: usize) {
         let Some(i) = line.checked_sub(self.history.dropped + 1) else { return };
-        let above = match i.checked_sub(self.history.len()) {
+        self.main_line_mut(i).wrapped = false
+    }
+    /// Línea `i` de las conservadas en la pantalla principal, que debe ser la activa.
+    fn main_line_mut(&mut self, i: usize) -> &mut Line {
+        match i.checked_sub(self.history.len()) {
             Some(y) => &mut self.lines[y],
             None => self.history.get_mut(i),
-        };
-        above.wrapped = false
+        }
     }
     /// Una región con historial metió `n` filas en `line`: las de debajo cambian de número.
     pub(crate) fn rows_inserted(&mut self, line: usize, n: usize) {
@@ -495,25 +824,20 @@ impl Terminal {
     pub(crate) fn trim_cards(&mut self) {
         let first = self.history.dropped;
         while self.cards.list.get(1).is_some_and(|c| c.start <= first) {
-            self.cards.list.pop_front();
+            self.cards.drop_first()
         }
-        if let Some(c) = self.cards.list.front_mut().filter(|c| c.start < first) {
+        let cols = self.cols;
+        let Some(c) = self.cards.list.front_mut().filter(|c| c.start < first) else { return };
+        let cut = c.command_end.is_some_and(|p| p.line < first);
+        c.trim(first, cols);
+        // Si no le queda nada visible, sus filas ocultas pasan a la siguiente.
+        let shown = c.prompt;
+        if cut && self.cards.list.get(1).is_some_and(|n| n.start <= shown) {
+            self.cards.drop_first();
+            let c = &mut self.cards.list[0];
+            let hidden = c.above.hidden + c.hidden_rows(cols);
             c.start = first;
-            c.prompt = c.prompt.max(first);
-            c.input = c.input.filter(|p| p.line >= first);
-            c.output = c.output.map(|o| o.max(first));
-            if c.command_end.is_some_and(|p| p.line < first) {
-                // Las filas ocultas que queden pasan al principio de la tarjeta.
-                c.prompt = first.max(c.hidden.end);
-                c.command_end = None;
-                c.hidden = 0..0;
-                // Si no le queda nada visible, esas filas pasan a la siguiente.
-                let shown = c.prompt;
-                if let Some(next) = self.cards.list.get_mut(1).filter(|n| n.start <= shown) {
-                    next.start = first;
-                    self.cards.list.pop_front();
-                }
-            }
+            c.above.hidden = hidden.saturating_sub(c.hidden_rows(cols))
         }
     }
     /// Un programa borró la pantalla entera.
@@ -536,16 +860,17 @@ impl Terminal {
             c.output = c.output.map(|o| kept(o).unwrap_or(top));
             let end = c.command_end.filter(|_| c.input.is_some()).and_then(|p| Some(GridPoint::new(kept(p.line)?, p.col)));
             c.set_command_end(end, kept(c.hidden.end).unwrap_or(top), self.cols);
-            self.cards.list.push_back(c)
+            self.cards.put(c, self.cols)
         } else {
-            self.cards.push(Loose, top, top)
+            self.cards.push(Loose, top, top, self.cols)
         }
         self.cards.update_guard()
     }
 
     // --- Cambio de ancho
 
-    /// Puntos que deben seguir a su texto, en orden: inicio, prompt, B, final del comando y de su línea, y salida de cada tarjeta.
+    /// Puntos que deben seguir a su texto, en orden: inicio, prompt, B, final del comando y de su línea, y salida de cada
+    /// tarjeta. Al final, la fila en la que alguien empezó a leer.
     pub(crate) fn card_points(&self) -> Vec<GridPoint> {
         let mut v = Vec::with_capacity(4 * self.cards.list.len());
         for c in &self.cards.list {
@@ -555,6 +880,8 @@ impl Terminal {
             let same_row = |o| c.input.filter(|p| p.line == o).map_or(0, |p| p.col);
             v.extend(c.output.map(|o| GridPoint::new(o, same_row(o))))
         }
+        let last = v.last().map_or(0, |p| p.line);
+        v.extend(self.cards.reading.map(|y| GridPoint::new(y.max(last), 0)));
         v
     }
     /// Recoloca las tarjetas con lo que `reflow` devolvió para `card_points`.
@@ -568,10 +895,15 @@ impl Terminal {
             c.input = c.input.map(|_| next());
             let end = c.command_end.map(|_| (next(), next().line));
             c.output = c.output.map(|_| next().line);
+            if c.state != Writing && c.input.is_some_and(|p| input_row(p, self.cols) > last) {
+                // Llena la última fila: no quedaría nada visible.
+                c.input = None
+            }
             if let Some((end, tail)) = end {
-                c.set_command_end(Some(end), tail, self.cols)
+                c.set_command_end(Some(end).filter(|_| c.input.is_some()), tail, self.cols)
             }
         }
+        self.cards.reading = self.cards.reading.map(|_| next().line);
         // Al perder filas por abajo pueden coincidir varias: queda la última.
         let mut end = usize::MAX;
         for i in (0..self.cards.list.len()).rev() {
@@ -582,6 +914,9 @@ impl Terminal {
             } else {
                 end = self.cards.list[i].start
             }
+        }
+        for i in 0..self.cards.list.len() {
+            self.cards.list[i].above = if i == 0 { Above::default() } else { self.cards.below(i - 1, self.cols) }
         }
         self.trim_cards();
         self.cards.update_guard()

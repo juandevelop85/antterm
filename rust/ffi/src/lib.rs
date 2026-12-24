@@ -10,6 +10,7 @@ use antterm_core::*;
 use std::ffi::c_void;
 use std::mem::ManuallyDrop;
 use std::sync::{Arc, MutexGuard};
+use std::time::Instant;
 use wire::{Reader, Writer};
 
 // --- Memoria
@@ -256,6 +257,13 @@ pub extern "C" fn ant_term_word(t: &Terminal, line: i64, col: i64) -> AntSelecti
 pub extern "C" fn ant_term_logical_line(t: &Terminal, line: i64, col: i64) -> AntSelection {
     t.line_selection(point(line, col)).into()
 }
+/// Columnas seleccionadas de una línea, ambas incluidas. `false` si no tiene ninguna.
+#[no_mangle]
+pub unsafe extern "C" fn ant_term_selected_columns(t: &Terminal, s: &AntSelection, line: i64, from: *mut usize, to: *mut usize) -> bool {
+    let Some(c) = t.selected_columns(&(*s).into(), line.max(0) as usize) else { return false };
+    (*from, *to) = c;
+    true
+}
 #[no_mangle]
 pub extern "C" fn ant_term_select_all(t: &mut Terminal) {
     t.select_all()
@@ -273,6 +281,136 @@ pub unsafe extern "C" fn ant_term_search(t: &Terminal, p: *const u8, n: usize) -
 #[no_mangle]
 pub extern "C" fn ant_term_responses(t: &mut Terminal) -> AntBuf {
     t.take_responses().into()
+}
+
+// --- Disposición y tarjetas
+
+#[no_mangle]
+pub extern "C" fn ant_term_set_metrics(t: &mut Terminal, cell: i32, header: i32, gap: i32) {
+    t.set_metrics(Metrics { cell, header, gap })
+}
+/// Toda la disposición en un bloque: se pide una vez por fotograma.
+#[no_mangle]
+pub extern "C" fn ant_term_layout(t: &Terminal) -> AntBuf {
+    let l = t.layout();
+    let mut w = Writer::default();
+    w.list(l.rows.iter(), |w, r| {
+        w.int(r.line);
+        w.int(r.y);
+        w.int(r.from);
+        w.int(r.to)
+    });
+    w.list(l.frames.iter(), |w, f| {
+        w.int(f.card);
+        w.int(f.top);
+        w.int(f.bottom);
+        w.opt(f.header, Writer::int);
+        w.int(f.state as u8);
+        w.opt(f.status, Writer::int);
+        let c = t.card(f.card);
+        w.bool(c.is_some_and(|c| c.failed()));
+        w.bool(c.is_some_and(|c| c.incomplete))
+    });
+    w.opt(l.cursor, |w, (x, y)| {
+        w.int(x);
+        w.int(y)
+    });
+    w.opt(l.scroll, |w, (above, total)| {
+        w.int(above);
+        w.int(total)
+    });
+    w.0.into()
+}
+#[repr(C)]
+pub struct AntHit {
+    /// 0 celda, 1 cabecera (`card` y `col`), 2 separación (la celda más cercana).
+    kind: u8,
+    card: u32,
+    line: i64,
+    col: i64,
+}
+#[no_mangle]
+pub extern "C" fn ant_term_hit(t: &Terminal, col: usize, y: i32) -> AntHit {
+    let at = |kind, p: GridPoint| AntHit { kind, card: 0, line: p.line as i64, col: p.col as i64 };
+    match t.hit(col, y) {
+        Hit::Cell(p) => at(0, p),
+        Hit::Header { card, col } => AntHit { kind: 1, card, line: 0, col: col as i64 },
+        Hit::Gap(p) => at(2, p),
+    }
+}
+#[no_mangle]
+pub unsafe extern "C" fn ant_term_screen_cell(t: &Terminal, col: usize, y: i32, x: *mut usize, row: *mut usize) {
+    (*x, *row) = t.screen_cell(col, y)
+}
+#[no_mangle]
+pub unsafe extern "C" fn ant_term_cursor_at_end(t: &Terminal, x: *mut i32, y: *mut i32) {
+    (*x, *y) = t.cursor_at_end()
+}
+#[no_mangle]
+pub extern "C" fn ant_term_scroll_px(t: &mut Terminal, delta: i64) {
+    t.scroll_px(delta)
+}
+#[no_mangle]
+pub extern "C" fn ant_term_at_bottom(t: &Terminal) -> bool {
+    t.at_bottom()
+}
+#[no_mangle]
+pub extern "C" fn ant_term_should_follow(t: &Terminal) -> bool {
+    t.should_follow()
+}
+#[no_mangle]
+pub extern "C" fn ant_term_keep_view(t: &mut Terminal) {
+    t.keep_view()
+}
+#[no_mangle]
+pub unsafe extern "C" fn ant_term_enable_cards(t: &mut Terminal, p: *const u8, n: usize) {
+    t.enable_cards(text(p, n))
+}
+#[no_mangle]
+pub extern "C" fn ant_term_set_cards_visible(t: &mut Terminal, on: bool) {
+    t.set_cards_visible(on)
+}
+/// Sin valor si la tarjeta no lleva cabecera. Las celdas van como un bloque de `AntCell`.
+#[no_mangle]
+pub extern "C" fn ant_term_card_header(t: &Terminal, id: u32, buttons: bool) -> AntBuf {
+    let Some(h) = t.card_header(id, buttons, Instant::now()) else { return None.into() };
+    let mut w = Writer::default();
+    // `Cell` es repr(C) y no tiene relleno.
+    w.bytes(unsafe { std::slice::from_raw_parts(h.cells.as_ptr().cast(), std::mem::size_of_val(&h.cells[..])) });
+    w.list(h.buttons.iter(), |w, b| {
+        w.int(b.action as u8);
+        w.int(b.from);
+        w.int(b.to);
+        w.bool(b.enabled)
+    });
+    w.0.into()
+}
+#[no_mangle]
+pub extern "C" fn ant_term_card_text(t: &Terminal, id: u32, action: u8) -> AntBuf {
+    const ACTIONS: [CardAction; 4] = [CardAction::CopyCommand, CardAction::CopyOutput, CardAction::Repeat, CardAction::CopyAll];
+    t.card_text(id, ACTIONS[action as usize]).into()
+}
+#[no_mangle]
+pub extern "C" fn ant_term_can_repeat(t: &Terminal, id: u32) -> bool {
+    t.can_repeat(id)
+}
+/// `from` y el resultado: -1 es «ninguna».
+#[no_mangle]
+pub extern "C" fn ant_term_step_card(t: &Terminal, from: i64, delta: isize) -> i64 {
+    t.step_card(u32::try_from(from).ok(), delta).map_or(-1, i64::from)
+}
+#[no_mangle]
+pub extern "C" fn ant_term_reveal_card(t: &mut Terminal, id: u32) {
+    t.reveal_card(id)
+}
+/// Segundos hasta que cambie el tiempo de la tarjeta en marcha; -1 si no hay.
+#[no_mangle]
+pub extern "C" fn ant_term_next_tick(t: &Terminal) -> f64 {
+    t.next_tick(Instant::now()).map_or(-1.0, |d| d.as_secs_f64())
+}
+#[no_mangle]
+pub extern "C" fn ant_term_accessible_text(t: &Terminal) -> AntBuf {
+    t.accessible_text().into_bytes().into()
 }
 
 type OnEvent = extern "C" fn(*mut c_void, u8, *const u8, usize);
@@ -369,7 +507,7 @@ pub unsafe extern "C" fn ant_session_open(p: *const u8, n: usize, error: *mut i3
     let mut r = Reader(input(p, n));
     let o = SessionOptions {
         command: r.opt(|r| r.list(Reader::str)), directory: r.opt(Reader::str), environment: r.list(|r| (r.str(), r.str())).into_iter().collect(),
-        cols: r.size(), rows: r.size(), scrollback: r.size(),
+        cols: r.size(), rows: r.size(), scrollback: r.size(), cards: r.bool(),
     };
     match Session::open(o, |_| {}) {
         Ok(s) => Arc::into_raw(s),
@@ -457,7 +595,7 @@ fn write_config(c: &Config) -> AntBuf {
     for v in [c.cursor_style as usize, c.scrollback_lines, c.window_cols, c.window_rows] {
         w.int(v)
     }
-    for v in [c.cursor_blink, c.copy_on_select, c.confirm_close, c.paste_protection, c.bold_is_bright, c.git_pull_requests] {
+    for v in [c.cursor_blink, c.copy_on_select, c.confirm_close, c.paste_protection, c.bold_is_bright, c.git_pull_requests, c.command_cards] {
         w.bool(v)
     }
     w.str(&c.option_as_alt);

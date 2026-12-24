@@ -165,6 +165,11 @@ public final class Terminal {
     public func wordSelection(at p: GridPoint) -> Selection { Selection(ant_term_word(ptr, Int64(p.line), Int64(p.col))) }
     public func lineSelection(at p: GridPoint) -> Selection { Selection(ant_term_logical_line(ptr, Int64(p.line), Int64(p.col))) }
     public func selectAll() { ant_term_select_all(ptr) }
+    /// Columnas seleccionadas de una línea. Un rectángulo lo es en lo que se ve, con los prompts ocultos.
+    public func columns(of s: Selection, line: Int) -> ClosedRange<Int>? {
+        var a = 0, b = 0
+        return withUnsafePointer(to: s.c) { ant_term_selected_columns(ptr, $0, Int64(line), &a, &b) } ? a...b : nil
+    }
     public func text(in s: Selection) -> String { withUnsafePointer(to: s.c) { string(ant_term_text_in(ptr, $0))! } }
     public var selectedText: String? { string(ant_term_selected_text(ptr)) }
     /// URL bajo un punto: OSC 8 o texto con esquema http/https/file/mailto.

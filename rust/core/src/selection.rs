@@ -1,4 +1,4 @@
-use crate::cell::{widths, Line, SPACER, SPACER_HEAD};
+use crate::cell::{widths, Line, EOL_MARK, SPACER, SPACER_HEAD};
 use crate::terminal::Terminal;
 
 /// Línea absoluta (estable aunque el historial avance) y columna.
@@ -107,7 +107,26 @@ impl Terminal {
         self.selection = Some(Selection::new(GridPoint::new(f, 0), GridPoint::new(f + self.total_lines() - 1, self.cols - 1)))
     }
 
+    /// Columnas seleccionadas de una línea, ambas incluidas. Un rectángulo lo es en lo que se ve: la fila del comando se dibuja
+    /// sin su prompt, así que ahí son otras columnas.
+    pub fn selected_columns(&self, sel: &Selection, line: usize) -> Option<(usize, usize)> {
+        let all = sel.columns(line, self.cols)?;
+        if !sel.rectangular || !self.cards_active() {
+            return Some(all);
+        }
+        let from = |line| self.visible_columns(line).map_or(0, |c| c.0);
+        let drawn = |p: GridPoint| p.col.saturating_sub(from(p.line)) + from(line);
+        let (a, b) = (drawn(sel.anchor), drawn(sel.head));
+        Some((a.min(b), a.max(b)))
+    }
     pub fn text_in(&self, sel: &Selection) -> String {
+        self.text_without(sel, 0)
+    }
+    /// Texto de la salida de un comando, sin lo que le añadió zsh.
+    pub(crate) fn output_in(&self, sel: &Selection) -> String {
+        self.text_without(sel, EOL_MARK)
+    }
+    fn text_without(&self, sel: &Selection, skip: u16) -> String {
         let mut out = String::new();
         let (first, mut last) = (sel.start().line.max(self.first_abs()), sel.end().line);
         let cards = self.cards_active();
@@ -115,7 +134,7 @@ impl Terminal {
             last -= 1
         }
         for y in first..=last {
-            let (Some(l), Some((mut a, mut b))) = (self.line(y), sel.columns(y, self.cols)) else { continue };
+            let (Some(l), Some((mut a, mut b))) = (self.line(y), self.selected_columns(sel, y)) else { continue };
             let mut wrapped = l.wrapped;
             if cards {
                 let Some((from, to)) = self.visible_columns(y) else { continue };
@@ -127,7 +146,7 @@ impl Terminal {
             }
             let from = out.len();
             for c in l.cells.iter().take(b).skip(a) {
-                if !c.has(SPACER | SPACER_HEAD) {
+                if !c.has(SPACER | SPACER_HEAD | skip) {
                     c.push_text(&mut out)
                 }
             }

@@ -31,7 +31,7 @@ public enum PackedColor {
     }
 }
 
-/// Misma disposición en memoria que `AntCell`: las líneas se copian en bloque (lo comprueba `Line`).
+/// Misma disposición en memoria que `AntCell`: las celdas se copian en bloque.
 public struct Cell: Equatable {
     /// Escalar Unicode, 0 si está vacía, o un grupo de varios escalares (`isCluster`).
     public var cp: UInt32 = 0
@@ -44,6 +44,19 @@ public struct Cell: Equatable {
 
     @inlinable public var isCluster: Bool { cp & 0x8000_0000 != 0 }
     public var text: String { cp == 0 ? " " : string(ant_cell_text(cp))! }
+
+    private static let sameLayout = MemoryLayout<Cell>.stride == MemoryLayout<AntCell>.stride
+        && MemoryLayout<Cell>.offset(of: \.ul) == MemoryLayout<AntCell>.offset(of: \.ul)
+        && MemoryLayout<Cell>.offset(of: \.flags) == MemoryLayout<AntCell>.offset(of: \.flags)
+        && MemoryLayout<Cell>.offset(of: \.link) == MemoryLayout<AntCell>.offset(of: \.link)
+    /// Copia un bloque de `AntCell`, aunque no esté alineado.
+    static func array(_ p: UnsafeRawBufferPointer) -> [Cell] {
+        precondition(sameLayout, "Cell y AntCell difieren")
+        return Array(unsafeUninitializedCapacity: p.count / MemoryLayout<Cell>.stride) { out, n in
+            UnsafeMutableRawBufferPointer(out).copyMemory(from: p)
+            n = p.count / MemoryLayout<Cell>.stride
+        }
+    }
 }
 
 public struct Line {
@@ -51,17 +64,8 @@ public struct Line {
     /// La línea continúa en la siguiente (salto automático, no un LF).
     public var wrapped: Bool
 
-    private static let sameLayout = MemoryLayout<Cell>.stride == MemoryLayout<AntCell>.stride
-        && MemoryLayout<Cell>.offset(of: \.ul) == MemoryLayout<AntCell>.offset(of: \.ul)
-        && MemoryLayout<Cell>.offset(of: \.flags) == MemoryLayout<AntCell>.offset(of: \.flags)
-        && MemoryLayout<Cell>.offset(of: \.link) == MemoryLayout<AntCell>.offset(of: \.link)
-
     init(_ p: UnsafePointer<AntCell>, count: Int, wrapped: Bool) {
-        precondition(Self.sameLayout, "Cell y AntCell difieren")
-        cells = Array(unsafeUninitializedCapacity: count) { out, n in
-            UnsafeMutableRawBufferPointer(out).copyMemory(from: UnsafeRawBufferPointer(start: p, count: count * MemoryLayout<AntCell>.stride))
-            n = count
-        }
+        cells = Cell.array(UnsafeRawBufferPointer(start: p, count: count * MemoryLayout<AntCell>.stride))
         self.wrapped = wrapped
     }
 }

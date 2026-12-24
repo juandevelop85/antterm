@@ -7,22 +7,22 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-struct Exit(Mutex<Sender<i32>>);
+pub(super) struct Exit(pub Mutex<Sender<i32>>);
 impl SessionHandler for Exit {
     fn exit(&self, code: i32) {
         let _ = self.0.lock().unwrap().send(code);
     }
 }
-struct Harness {
-    s: Arc<Session>,
-    exit: Receiver<i32>,
+pub(super) struct Harness {
+    pub s: Arc<Session>,
+    pub exit: Receiver<i32>,
 }
 impl Drop for Harness {
     fn drop(&mut self) {
         self.s.terminate()
     }
 }
-const LANG: &str = if cfg!(target_os = "macos") { "en_US.UTF-8" } else { "C.UTF-8" };
+pub(super) const LANG: &str = if cfg!(target_os = "macos") { "en_US.UTF-8" } else { "C.UTF-8" };
 fn start(cmd: &[&str]) -> Harness {
     let (tx, exit) = channel();
     let mut o = SessionOptions { command: Some(cmd.iter().map(|s| s.to_string()).collect()), directory: Some("/tmp".into()), ..Default::default() };
@@ -37,26 +37,26 @@ fn shell() -> Harness {
     h
 }
 impl Harness {
-    fn wait(&self, what: &str, cond: impl Fn(&Terminal) -> bool) {
+    pub fn wait(&self, what: &str, cond: impl Fn(&Terminal) -> bool) {
         let end = Instant::now() + Duration::from_secs(8);
         while !self.s.with(|t| cond(t)) {
             assert!(Instant::now() < end, "Tiempo agotado: {what}\n{}", self.screen());
             std::thread::sleep(Duration::from_millis(10))
         }
     }
-    fn screen(&self) -> String {
+    pub fn screen(&self) -> String {
         self.s.with(|t| t.screen_text())
     }
-    fn text(&self, s: &str) {
+    pub fn text(&self, s: &str) {
         self.wait(s, |t| t.screen_text().contains(s))
     }
-    fn write(&self, s: &str) {
+    pub fn write(&self, s: &str) {
         self.s.write(s.as_bytes().to_vec())
     }
-    fn key(&self, k: Key, m: u8) {
+    pub fn key(&self, k: Key, m: u8) {
         self.s.send(&KeyInput::new(k, m))
     }
-    fn code(&self) -> i32 {
+    pub fn code(&self) -> i32 {
         self.exit.recv_timeout(Duration::from_secs(8)).expect("no terminó")
     }
 }

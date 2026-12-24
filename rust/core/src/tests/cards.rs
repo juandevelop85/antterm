@@ -3,7 +3,7 @@ use crate::*;
 use std::time::{Duration, Instant};
 
 /// Cambia `<A>`, `<B>`, `<C:cmd>` y `<D:n>` por la marca con la clave de prueba.
-fn marks(t: &mut Terminal, s: &str) {
+pub(super) fn marks(t: &mut Terminal, s: &str) {
     let mut out = String::new();
     let mut rest = s;
     while let Some(i) = rest.find('<') {
@@ -13,6 +13,7 @@ fn marks(t: &mut Terminal, s: &str) {
         let field = match kind {
             "C" if !arg.is_empty() => format!(";cmd={}", arg.replace(' ', "\\ ")),
             "D" => format!(";e={arg}"),
+            "A" if !arg.is_empty() => format!(";{arg}"),
             _ => String::new(),
         };
         out.push_str(&format!("\x1b]133;{kind};k=clave{field}\x1b\\"));
@@ -21,10 +22,10 @@ fn marks(t: &mut Terminal, s: &str) {
     out.push_str(rest);
     t.feed(out.as_bytes())
 }
-fn term(cols: usize, rows: usize, s: &str) -> Terminal {
+pub(super) fn term(cols: usize, rows: usize, s: &str) -> Terminal {
     term_sb(cols, rows, 100, s)
 }
-fn term_sb(cols: usize, rows: usize, scrollback: usize, s: &str) -> Terminal {
+pub(super) fn term_sb(cols: usize, rows: usize, scrollback: usize, s: &str) -> Terminal {
     let mut t = Terminal::new(cols, rows, scrollback);
     t.enable_cards("clave".into());
     t.set_cards_visible(true);
@@ -50,16 +51,17 @@ fn visible(t: &Terminal) -> Vec<String> {
     }
     v
 }
-fn find(t: &Terminal, text: &str) -> usize {
+pub(super) fn find(t: &Terminal, text: &str) -> usize {
     let first = t.first_abs();
     (first..first + t.total_lines()).find(|y| t.line(*y).unwrap().text().contains(text)).unwrap_or_else(|| panic!("falta {text}"))
 }
-fn last(t: &Terminal) -> &Card {
+pub(super) fn last(t: &Terminal) -> &Card {
     t.cards().next_back().unwrap()
 }
 fn check(t: &Terminal) {
     let v: Vec<&Card> = t.cards().collect();
     assert!(v.windows(2).all(|w| w[0].start < w[1].start), "{v:?}");
+    assert!(v.iter().all(|c| t.card(c.id).is_some_and(|f| f.start == c.start)) && t.card(u32::MAX).is_none(), "{v:?}");
     for (i, c) in v.iter().enumerate() {
         let input = c.input.map_or(c.prompt, |p| p.line);
         assert!(c.start <= c.prompt && c.prompt <= input && c.output.is_none_or(|o| o >= input), "{c:?}");
@@ -381,6 +383,10 @@ fn salida_sin_salto_final() {
     }
     // Sin A, la B no parte el prompt; con el cursor al principio no hay salto.
     let t = term(10, 5, "<A>$ <B>x\r\n<C:x><D:0>$ <B>");
+    let mode = term(20, 5, "<A>$ <B>x\r\n<C:x><D:0>(ins)<A>$ <B>");
+    assert_eq!(visible(&mode), ["x", "(ins)$"]);
+    let mode = term(20, 5, "<A>$ <B>x\r\n<C:x>(ins)<D:0><N><A>$ <B>");
+    assert_eq!(visible(&mode), ["x", "(ins)$"]);
     assert!(last(&t).prompt == 1 && t.cursor_y() == 1);
 }
 #[test]
@@ -436,6 +442,25 @@ fn prompt_absorbido_desde_el_historial() {
     check(&t)
 }
 #[test]
+fn cambiar_el_tamano_mientras_un_programa_lee() {
+    let mut t = term(4, 6, &format!("<A>$ <B>x\r\n<C:x>{}\r\n\x1b[?2004h", "0123456789".repeat(4)));
+    t.resize(40, 4);
+    assert!(t.shell_idle());
+    check(&t);
+    assert_eq!(visible(&t)[..2], ["x", &"0123456789".repeat(4)]);
+    // Lo que se escribió desde que empezó a leer queda fuera de la tarjeta.
+    for (from, to) in [(4, 40), (40, 4), (7, 3)] {
+        let mut t = term(from, 12, "<A>$ <B>x\r\n<C:x>0123456789\r\n\x1b[?2004hotro> \r\nfin");
+        t.resize(to, 12);
+        assert!(t.shell_idle());
+        check(&t);
+        let c = t.cards().rfind(|c| c.state == Done).unwrap().id;
+        let (first, end) = (t.first_abs(), t.first_abs() + t.total_lines());
+        let text: String = (first..end).filter(|y| t.card_at(*y).unwrap().id == c).map(|y| t.line(y).unwrap().text()).collect();
+        assert_eq!(text, "$ x0123456789", "{from} {to}")
+    }
+}
+#[test]
 fn entrada_aleatoria() {
     let seed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64 | 1;
     println!("semilla {seed}");
@@ -467,6 +492,44 @@ fn entrada_aleatoria() {
             }
         }
     }
+}
+
+/// Lo que escribe zsh tras una salida sin salto final, y su aviso.
+fn zsh_end(cols: usize, mark: &str) -> String {
+    format!("\x1b[1m\x1b[7m{mark}\x1b[27m\x1b[0m{}\r{}\r<D:0;m=%1b[1m%1b[7m{}%1b[0m>", " ".repeat(cols - mark.len()), " ".repeat(mark.len()), mark.replace('%', "%25"))
+}
+#[test]
+fn marca_de_zsh() {
+    use CardAction::*;
+    let out = |t: &Terminal| t.card_text(t.cards().next().unwrap().id, CopyOutput);
+    for mark in ["%", "#", "%%", "[fin]"] {
+        for text in ["sin", "100%", "%", "a\r\nb", "0123456789", "0123456789abcdefghi", "0123456789abcdefghij", "[fin]", "hola\r\n", "", "日本"] {
+            for (rows, history) in [(6, 100), (2, 100), (2, 3)] {
+                let mut t = term_sb(10, rows, history, &format!("<A>$ <B>x\r\n<C:x>{text}{}<A>$ <B>", zsh_end(10, mark)));
+                let expected = Some(text.trim_end().replace('\r', "")).filter(|s| !s.is_empty());
+                assert_eq!(out(&t), expected, "{mark} {text}\n{}", t.screen_text());
+                assert_eq!(t.card_text(t.cards().next().unwrap().id, CopyAll), Some(expected.clone().map_or("x".into(), |s| format!("x\n{s}"))));
+                for cols in [3, 25, 10] {
+                    t.resize(cols, rows);
+                    if history > 3 {
+                        assert_eq!(out(&t), expected, "{mark} {text} {cols}")
+                    }
+                }
+            }
+        }
+    }
+    // Sin el aviso, con otra marca, sin su estilo o si no está justo donde zsh la escribe, se deja.
+    let put = |s: &str| out(&term(10, 6, &format!("<A>$ <B>x\r\n<C:x>{s}<A>$ <B>"))).unwrap();
+    assert_eq!(put("sin%\r\n<D:0>"), "sin%");
+    assert_eq!(put("sin%\r\n<D:0;m=%25>"), "sin%");
+    assert_eq!(put("sin%\r\n<D:0;m=%1b[7m%25>"), "sin%");
+    assert_eq!(put(&zsh_end(10, "%").replace("<D", "<D:0><D").replacen("\x1b[1m", "sin\x1b[1m", 1)), "sin%");
+    assert_eq!(put("sin%      \x20\x20\x20\r \r<D:0;m=%1b[7m%25>"), "sin%");
+    assert_eq!(put("sin%\x1b[K\r\n\x20\x20\x20\r<D:0;m=%25>"), "sin%");
+    // Solo la marca: no hay nada que copiar.
+    let t = term(80, 6, &format!("<A>$ <B>x\r\n<C:x> {}<A>$ <B>", zsh_end(80, "%")));
+    let id = t.cards().next().unwrap().id;
+    assert!(out(&t).is_none() && t.card_header(id, true, Instant::now()).unwrap().buttons.iter().all(|b| b.enabled == (b.action != CopyOutput)));
 }
 
 // --- Cabecera, textos y acciones
@@ -537,6 +600,12 @@ fn cabecera_de_cada_estado() {
         assert_eq!(red, if status == 1 { "Error 1" } else { "" });
         assert!(h.cells.iter().all(|c| c.cp == 0 || c.has(cell::FAINT) != (c.fg == cell::indexed(1))));
     }
+    // Menos de una décima no dice nada.
+    for (status, took, right) in [(0, 0.099, ""), (3, 0.0, "Error 3"), (3, 0.1, "Error 3 · 0,1 s")] {
+        let (t, id) = done(60, &dir, None, status, took);
+        assert_eq!(sides(&t, id, false).1, right);
+        assert_eq!(t.accessible_text().contains(" s\n"), took >= 0.1)
+    }
     // Sin carpeta ni código.
     let mut t = term(30, 6, "<A>$ <B>x\r\n<C:x>y\r\n<A>$ <B>");
     let id = t.cards().next().unwrap().id;
@@ -564,24 +633,73 @@ fn cabecera_en_marcha_y_siguiente_cambio() {
 }
 #[test]
 fn botones_de_la_cabecera() {
-    let dir = format!("{}/tienda", session::home());
-    let (mut t, id) = done(80, &dir, Some("main"), 1, 12.4);
-    assert_eq!(sides(&t, id, true), ("~/tienda · main".into(), "Copiar comando · Copiar salida · Repetir · Error 1 · 12,4 s".into()));
-    let h = t.card_header(id, true, Instant::now()).unwrap();
-    let names: Vec<(CardAction, String)> = h.buttons.iter().map(|b| (b.action, h.cells[b.from..b.to].iter().map(|c| c.text()).collect())).collect();
     use CardAction::*;
-    assert_eq!(names, [(CopyCommand, "Copiar comando".into()), (CopyOutput, "Copiar salida".into()), (Repeat, "Repetir".into())]);
-    // Los tres o ninguno, según el sitio; antes se acorta la carpeta.
-    for cols in 1..100 {
+    let dir = format!("{}/proyectos/tienda-online", session::home());
+    let (mut t, id) = done(120, &dir, Some("feature/new_changes"), 3, 12.4);
+    let mut at = |cols| {
         t.resize(cols, 10);
         let h = t.card_header(id, true, Instant::now()).unwrap();
-        assert_eq!((h.cells.len(), h.buttons.len()), (cols, if cols < 76 { 0 } else { 3 }), "{cols}");
+        // Lo que se pulsa es lo que se lee.
+        for b in &h.buttons {
+            let label: String = h.cells[b.from..b.to].iter().map(|c| c.text()).collect();
+            assert!(b.enabled && matches!((b.action, label.trim_start_matches("Copiar ").to_lowercase().as_str()), (CopyCommand, "comando") | (CopyOutput, "salida") | (Repeat, "repetir")), "{b:?} {label}")
+        }
+        sides(&t, id, true)
+    };
+    let full = "Copiar comando · Copiar salida · Repetir";
+    // Primero se acorta la carpeta, luego la rama; después se quita el tiempo y al final se acortan los botones.
+    assert_eq!(at(120), ("~/proyectos/tienda-online · feature/new_changes".into(), format!("Error 3 · 12,4 s · {full}")));
+    assert_eq!(at(100), ("…/tienda-online · feature/new_changes".into(), format!("Error 3 · 12,4 s · {full}")));
+    assert_eq!(at(90), ("…/tienda-online · feature/ne…".into(), format!("Error 3 · 12,4 s · {full}")));
+    assert_eq!(at(80), ("…/tienda-online".into(), format!("Error 3 · 12,4 s · {full}")));
+    assert_eq!(at(70), ("…/tienda-online".into(), format!("Error 3 · {full}")));
+    assert_eq!(at(60), ("…/tienda-online".into(), "Error 3 · Comando · Salida · Repetir".into()));
+    assert_eq!(at(43), ("…line".into(), "Error 3 · Comando · Salida · Repetir".into()));
+    assert_eq!(at(35).1, "Error 3 · Salida · Repetir");
+    assert_eq!(at(25).1, "Error 3 · Repetir");
+    assert_eq!(at(20).1, "Error 3 · 12,4 s");
+    assert_eq!(at(10).1, "Error 3")
+}
+/// Un botón no se mueve ni desaparece bajo el ratón: su sitio solo depende del ancho.
+#[test]
+fn botones_quietos() {
+    use CardAction::*;
+    let places = |h: Header| h.buttons.iter().map(|b| (b.action, b.from, b.to)).collect::<Vec<_>>();
+    let enabled = |t: &Terminal, id| t.card_header(id, true, Instant::now()).unwrap().buttons.iter().map(|b| b.enabled).collect::<Vec<_>>();
+    for cols in 1..130 {
+        let expected = match cols { 0..22 => 0, 22..31 => 1, 31..41 => 2, _ => 3 };
+        let mut t = term(cols, 30, "\x1b]7;file://mac/a/tienda\x07<A>$ <B>x\r\n<C:x>");
+        let (id, start) = (last(&t).id, last(&t).started.unwrap());
+        let before = places(t.card_header(id, true, start).unwrap());
+        assert_eq!(before.len(), expected, "{cols}");
+        assert!(before.last().is_none_or(|b| b.0 == Repeat && b.2 == cols));
+        t.card_mut(id).unwrap().branch = Some("una-rama-muy-larga".into());
+        for s in [1.0, 59.0, 3599.0, 360000.0] {
+            assert_eq!(places(t.card_header(id, true, start + secs(s)).unwrap()), before, "{cols} {s}")
+        }
+        for status in [0, 1, 130, 128 + libc::SIGTSTP, 255] {
+            let (mut t, id) = done(cols, "/a/tienda", None, status, 3599.0);
+            let h = t.card_header(id, true, Instant::now()).unwrap();
+            // El resultado se ve entero siempre que haya botones.
+            let result = match status { 0 => "", 1 => "Error 1", 255 => "Error 255", 130 => "Interrumpido", _ => "Suspendido" };
+            assert!(expected == 0 || header_text(&h).contains(result), "{cols} {}", header_text(&h));
+            assert_eq!(places(h), before, "{cols} {status}");
+            marks(&mut t, "algo");
+            assert_eq!(places(t.card_header(id, true, Instant::now()).unwrap()), before);
+            t.card_mut(id).unwrap().incomplete = true;
+            assert_eq!(places(t.card_header(id, true, Instant::now()).unwrap()), before)
+        }
     }
-    // Solo se ofrece lo que se puede hacer.
-    let t = term(80, 6, "<A>$ <B>x\r\n<C:x>");
-    let h = t.card_header(last(&t).id, true, Instant::now()).unwrap();
-    assert_eq!(h.buttons.iter().map(|b| b.action).collect::<Vec<_>>(), [CopyCommand]);
-    assert_eq!(h.buttons[0].to, 80)
+    // Lo que no se puede hacer se queda en su sitio, desactivado.
+    let mut t = term(80, 6, "<A>$ <B>x\r\n<C:x>");
+    let id = last(&t).id;
+    assert_eq!(enabled(&t, id), [true, false, false]);
+    marks(&mut t, "y\r\n");
+    assert_eq!(enabled(&t, id), [true, true, false]);
+    marks(&mut t, "<D:0><A>$ <B>");
+    assert_eq!(enabled(&t, id), [true; 3]);
+    marks(&mut t, "z");
+    assert_eq!(enabled(&t, id), [true, true, false])
 }
 #[test]
 fn cabecera_con_poco_ancho() {
@@ -763,6 +881,210 @@ fn comando_que_no_se_puede_reproducir() {
         assert_eq!(command(bad), None, "{bad:?}");
     }
     assert_eq!(command("cmd=rm\\ é".as_bytes()).as_deref(), Some("rm é"))
+}
+/// Con `v=1` el comando puede no ser el que se ejecutó: solo vale si es lo que se ve.
+#[test]
+fn comando_por_verificar() {
+    let read = |screen: &str, field: &str| {
+        let mut t = term(20, 9, &format!("<A>$ <B>{screen}\r\n"));
+        t.feed(format!("\x1b]133;C;k=clave;v=1;p=> ;{field}\x07").as_bytes());
+        assert_eq!(last(&t).state, Running);
+        last(&t).command.clone()
+    };
+    // Leídos de la pantalla serían dudosos: un hueco que pudo ser un tabulador y un texto que llega al borde.
+    for (s, field) in [("abcde fg", "cmd=abcde\\ fg"), ("echo 0123 56  89 1234", "cmd='echo 0123 56  89 1234'"), ("echo  7890123 567", "cmd='echo  7890123 567'")] {
+        assert_eq!(read(s, field).as_deref(), Some(s));
+        assert_eq!(read(s, "cmd=otro"), None, "{s}");
+    }
+    // Si no coincide, se lee de la pantalla con las reglas de siempre.
+    assert_eq!(read("ls", "cmd=pwd").as_deref(), Some("ls"));
+    assert_eq!(read("ls -l", "cmd=ls").as_deref(), Some("ls -l"));
+    assert_eq!(read("ls", "cmd=ls\\ -l").as_deref(), Some("ls"));
+    assert_eq!(read(" ls", "cmd=ls").as_deref(), Some(" ls"));
+    assert_eq!(read("ls     # x", "cmd=ls"), None);
+    assert_eq!(read("ls\x1b[1;17Hhora", "cmd=ls").as_deref(), Some("ls"));
+    assert_eq!(read("for x\r\n> do", "cmd=for\\ x"), None);
+    assert_eq!(read("a\tb", "cmd=$'a\\tb'"), None);
+    // Varias líneas: el historial las une, y cada una lleva delante el prompt de continuación.
+    assert_eq!(read("for x\r\n> do ls\r\n> done", "cmd='for x; do ls; done'").as_deref(), Some("for x; do ls; done"));
+    assert_eq!(read("a \\\r\n> b", "cmd='a b'").as_deref(), Some("a b"));
+    assert_eq!(read("echo 'a\r\n> b'", "cmd=echo\\ $'\\'a\\nb\\''").as_deref(), Some("echo 'a\nb'"));
+    for bad in ["'for x; do ls'", "'for x; do ls; done; rm'", "'do ls; done'", "done", "'for x; done'"] {
+        assert_eq!(read("for x\r\n> do ls\r\n> done", &format!("cmd={bad}")), None, "{bad}")
+    }
+    // El shell enseña el comando expandido en su propia fila.
+    assert_eq!(read("!!\r\nls -l", "cmd=ls\\ -l").as_deref(), Some("ls -l"));
+    assert_eq!(read("!!\r\nls -l", "cmd=ls"), None);
+    assert_eq!(read(" x\r\nls", "cmd=ls"), None);
+    assert_eq!(read("a^[b", "cmd=a^[b"), None)
+}
+/// Varias órdenes pegadas se ejecutan sin prompt en medio: la tarjeta no es de ninguna de ellas.
+#[test]
+fn varias_ordenes_en_una_tarjeta() {
+    let mut t = term(20, 9, "<A>$ <B>uno\r\ndos\r\n<C:uno>1\r\n<C:dos>2\r\n");
+    assert_eq!((states(&t), last(&t).command.clone()), (vec![Running], None));
+    marks(&mut t, "<D:0><A>$ <B>");
+    assert_eq!(states(&t), [Done, Writing]);
+    check(&t)
+}
+/// Con dos sitios posibles vale el más cercano al cursor.
+#[test]
+fn comando_redibujado_mas_cercano() {
+    let t = term(20, 9, "<A>ls\r\nlargo> <B>ls\r\x1b[K> ls\r\n<C:ls>");
+    assert_eq!(visible(&t), ["ls"]);
+    assert_eq!(last(&t).input, Some(GridPoint::new(1, 2)))
+}
+/// Un tema que acorta el prompt al ejecutar lo redibuja sin marcas: el comando ya no está donde B.
+#[test]
+fn prompt_que_se_acorta() {
+    let mut t = term(20, 9, "<A>dir\r\nlargo> <B>ls -l\r\x1b[A\x1b[J> ls -l\r\n<C:ls -l>x\r\n<D:0><A>dir\r\nlargo> <B>");
+    assert_eq!(visible(&t), ["ls -l", "x", "dir", "largo>"]);
+    // Sin salida, y en la misma fila.
+    marks(&mut t, "true\r\x1b[A\x1b[J> true\r\n<C:true><D:0><A>$largo> <B>pwd\r\x1b[K> pwd\r\n<C:pwd>/\r\n<D:0><A>$ <B>");
+    assert_eq!(visible(&t), ["ls -l", "x", "true", "pwd", "/", "$"]);
+    assert_eq!(states(&t), [Done, Done, Done, Writing]);
+    // Comando desconocido: se ve la fila entera.
+    marks(&mut t, "a\r\n<C:a><D:0><A>dir\r\n$ <B>\r\x1b[A\x1b[J> \x1b[1;1H\x1b[9;1H<C>");
+    assert!(states(&t).ends_with(&[Running]));
+    let t = term(20, 9, "<A>dir\r\n$ <B>b\r\x1b[A\x1b[J> otro\r\n<C:b><D:0><A>$ <B>");
+    assert_eq!(visible(&t), ["> otro", "$"]);
+    check(&t)
+}
+/// D sin comando dice dónde acabó lo escrito, aunque el tema enseñe algo antes del prompt siguiente.
+#[test]
+fn linea_cancelada_y_tema_con_linea_en_blanco() {
+    let mut t = term(20, 9, "hola\r\n<A>$ <B>abc^C\r\n<D:130>\r\n<A>$ <B>");
+    assert_eq!(visible(&t), ["hola", "$"]);
+    marks(&mut t, "abc^C\r\n<D:130>aviso\r\n<A>$ <B>");
+    assert_eq!(visible(&t), ["hola", "aviso", "$"]);
+    // Más filas de las escritas: pueden ser de un proceso en segundo plano.
+    marks(&mut t, "uno\r\ndos\r\n<D:0>\r\n<A>$ <B>");
+    assert_eq!(visible(&t), ["hola", "aviso", "uno", "dos", "$"]);
+    check(&t)
+}
+/// bash avisa del final cuando PROMPT_COMMAND ya escribió: lo que cuenta es dónde dejó de leer.
+#[test]
+fn final_que_llega_tarde() {
+    let mut t = term(20, 12, "\x1b[?2004h<A>$ <B>abc^C\x1b[?2004l\r\x1b[?2004h\x1b[?2004l\r\r\n\r\n<D:;l=1><A:l=1>$ <B>");
+    assert_eq!(visible(&t), ["$"]);
+    marks(&mut t, "\r\n\x1b[?2004l\r\r\n<D:;l=1><A:l=1>$ <B>");
+    assert_eq!(visible(&t), ["$"]);
+    // Más filas de las escritas: un proceso en segundo plano, también si después se cancela.
+    marks(&mut t, "uno\r\ndos\r\n^C\x1b[?2004l\r\r\n\r\n<D:;l=1><A:l=1>$ <B>");
+    assert_eq!(visible(&t), ["uno", "dos", "^C", "$"]);
+    check(&t)
+}
+/// PROMPT_COMMAND escribió algo en la fila del prompt, o la salida no acabó en salto: no se toca y va sin tarjeta.
+#[test]
+fn prompt_pegado_a_otro_texto() {
+    let mut t = term(20, 12, "hora <A:l=1>$ <B>ls\r\n<C:ls>a\r\n");
+    assert!(!t.cards_active() && t.cards().all(|c| c.state == Loose));
+    marks(&mut t, "<D:0;l=1><A:l=1>$ <B>ls\r\n<C:ls>a\r\nb<D:3;l=1><A:l=1>$ <B>pwd\r\n<C:pwd>/\r\n");
+    assert!(t.cards_active());
+    assert_eq!(states(&t), [Loose, Done, Loose]);
+    assert_eq!(visible(&t)[2..], ["ls", "a", "b$ pwd", "/"]);
+    // El siguiente vuelve a tener tarjeta, y la anterior no cambia.
+    marks(&mut t, "<D:5;l=1><A:l=1>$ <B>true\r\n<C:true><D:0;l=1><A:l=1>$ <B>");
+    assert_eq!(t.cards().filter(|c| c.state == Done).map(|c| (c.command.as_deref(), c.status)).collect::<Vec<_>>(), [(Some("ls"), Some(3)), (Some("true"), Some(0))]);
+    check(&t)
+}
+/// El shell vuelve a leer sin haber avisado del final.
+#[test]
+fn prompt_sin_marcas_tras_un_comando() {
+    let running = "\x1b[?2004h<A>$ <B>ls\r\n\x1b[?2004l\r<C:ls>a\r\n";
+    // Sin nadie leyendo no se cierra.
+    let mut t = term(20, 12, running);
+    assert!(!t.shell_idle());
+    marks(&mut t, "\x1b[?2004huno\r\notro> ");
+    assert!(t.shell_idle() && !t.shell_idle());
+    assert_eq!((states(&t), t.card_at(find(&t, "uno")).unwrap().state), (vec![Done, Loose], Loose));
+    // El código llega con el comando siguiente, que va sin tarjeta.
+    marks(&mut t, "ls\r\n<D:4><L>b\r\n<D:7>");
+    let c = t.cards().find(|c| c.state == Done).unwrap();
+    assert_eq!((c.status, c.command.as_deref()), (Some(4), Some("ls")));
+    assert_eq!(visible(&t), ["ls", "a", "uno", "otro> ls", "b"]);
+    marks(&mut t, "<A>$ <B>");
+    assert_eq!(states(&t), [Done, Loose, Writing]);
+    // Lo mismo si se escribió antes de poder comprobarlo, o si ya no habrá más marcas.
+    for next in ["<L>", "<C:ls>"] {
+        let mut t = term(20, 12, &format!("{running}\x1b[?2004hotro> ls\r\n\x1b[?2004l\r<D:4>{next}b\r\n"));
+        assert_eq!((states(&t), t.card_at(find(&t, "otro")).unwrap().state), (vec![Done, Loose], Loose));
+        assert!(t.cards_active() == (next == "<L>") && !t.shell_idle());
+        check(&t)
+    }
+    // Un programa que ya dejó de leer.
+    let mut t = term(20, 12, &format!("{running}\x1b[?2004h>>> \r\n\x1b[?2004l"));
+    assert!(!t.shell_idle());
+    // Un shell que no usa el pegado entre corchetes: el prompt está en la fila del cursor.
+    let mut t = term(20, 12, "<A>$ <B>ls\r\n<C:ls>a\r\notro> ");
+    assert!(t.shell_idle() && t.card_at(find(&t, "otro")).unwrap().state == Loose);
+    check(&t)
+}
+/// Comprueba qué se ofrece y se copia de una tarjeta a la que puede faltarle salida, y devuelve su cabecera.
+fn incomplete(t: &Terminal, command: &str) -> String {
+    use CardAction::*;
+    let c = t.cards().find(|c| c.command.as_deref() == Some(command)).unwrap();
+    assert!(c.incomplete && c.state == Done, "{c:?}");
+    let h = t.card_header(c.id, true, Instant::now()).unwrap();
+    let repeat = t.can_repeat(c.id);
+    assert_eq!(h.buttons.iter().map(|b| (b.action, b.enabled)).collect::<Vec<_>>(), [(CopyCommand, true), (CopyOutput, false), (Repeat, repeat)]);
+    assert_eq!([CopyCommand, Repeat].map(|a| t.card_text(c.id, a)), [Some(command.to_string()), Some(command.to_string())]);
+    assert_eq!([CopyOutput, CopyAll].map(|a| t.card_text(c.id, a)), [None, None]);
+    header_text(&t.card_header(c.id, false, Instant::now()).unwrap()).trim().into()
+}
+/// La última fila de la salida quedó en la del prompt: no se copia a medias, pero el tiempo es bueno.
+#[test]
+fn salida_cortada_por_el_prompt() {
+    let mut t = term(60, 12, "<A:l=1>$ <B>ls\r\n<C:ls>a\r\nb<D:3;l=1><A:l=1>$ <B>");
+    assert_eq!(incomplete(&t, "ls"), "Error 3");
+    // Sigue así al cambiar el ancho y con el prompt siguiente, que ya permite repetir.
+    marks(&mut t, "\r\n<D:;l=1><A:l=1>$ <B>");
+    t.resize(50, 12);
+    assert_eq!(incomplete(&t, "ls"), "Error 3");
+    assert!(t.can_repeat(t.cards().find(|c| c.state == Done).unwrap().id));
+    // El texto seleccionado a mano se copia como siempre.
+    let y = find(&t, "a");
+    t.selection = Some(Selection::new(GridPoint::new(y, 0), GridPoint::new(y + 1, 0)));
+    assert_eq!(t.selected_text().as_deref(), Some("a\nb"));
+    // También si se perdió el final.
+    let t = term(60, 12, "<A:l=1>$ <B>ls\r\n<C:ls>a\r\nb<A:l=1>$ <B>");
+    assert_eq!(incomplete(&t, "ls"), "");
+    // Con salto final, o si el prompt pegado no va justo detrás, no falta nada.
+    let t = term(60, 12, "<A:l=1>$ <B>ls\r\n<C:ls>a\r\n<D:0;l=1><A:l=1>$ <B>\r\nhora <D:;l=1><A:l=1>$ <B>");
+    let c = t.cards().next().unwrap();
+    assert!(!c.incomplete && t.card_text(c.id, CardAction::CopyAll).as_deref() == Some("ls\na"));
+}
+/// Sin A, o con el modo de edición delante, solo se sabe por la columna en la que bash empezó a leer.
+#[test]
+fn salida_cortada_por_un_prompt_con_texto_delante() {
+    for prompt in ["(venv) <D:0>$ <B>", "(ins)<D:0><N><A>$ <B>"] {
+        let run = |out: &str| term(60, 12, &format!("\x1b[?2004h<A>$ <B>ls\r\n\x1b[?2004l\r<C:ls>{out}\x1b[?2004h{prompt}"));
+        assert_eq!(incomplete(&run("a\r\nb"), "ls"), "");
+        let mut t = run("a\r\nb\r\n");
+        let id = t.cards().next().unwrap().id;
+        assert_eq!(t.card_text(id, CardAction::CopyOutput).as_deref(), Some("a\nb"));
+        // Un programa que leyó a mitad de fila no cuenta para el comando siguiente.
+        marks(&mut t, &format!("x\r\n\x1b[?2004l\r<C:x>dime \x1b[?2004h\r\n\x1b[?2004l\x1b[?2004h{prompt}y\r\n<C:y>z\r\n{prompt}"));
+        assert!(t.cards().all(|c| !c.incomplete));
+        check(&t)
+    }
+    // Si la salida se separa del prompt, no falta nada.
+    let t = term(60, 12, "<A>$ <B>ls\r\n<C:ls>b\x1b[?2004h<D:0><A>$ <B>");
+    let c = t.cards().next().unwrap();
+    assert!(!c.incomplete && t.card_text(c.id, CardAction::CopyOutput).as_deref() == Some("b"));
+}
+/// Cerrada al ver el shell esperando: ni la salida ni el tiempo son de fiar, y el código llega después.
+#[test]
+fn cerrada_sin_aviso_del_final() {
+    let mut t = term(60, 12, "<A>$ <B>ls\r\n<C:ls>a\r\ndime ");
+    assert!(t.shell_idle());
+    assert_eq!(incomplete(&t, "ls"), "");
+    marks(&mut t, "x\r\nfin\r\n<D:7><A>$ <B>");
+    assert_eq!(incomplete(&t, "ls"), "Error 7");
+    assert_eq!(t.accessible_text().trim_end(), "Error 7\nls\na\ndime x\nfin\n$");
+    // Lo mismo si se escribió la orden siguiente antes de poder comprobarlo.
+    let t = term(60, 12, "\x1b[?2004h<A>$ <B>ls\r\n\x1b[?2004l\r<C:ls>a\r\n\x1b[?2004hotro> x\r\n\x1b[?2004l\r<D:4><L>b\r\n");
+    assert_eq!(incomplete(&t, "ls"), "Error 4");
 }
 #[test]
 fn cuando_se_busca_la_rama() {

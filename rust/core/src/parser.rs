@@ -37,6 +37,7 @@ impl Terminal {
             }
             i += 1
         }
+        self.settle_view()
     }
 
     fn ground(&mut self, b: u8) {
@@ -587,7 +588,10 @@ impl Terminal {
                     self.restore_cursor()
                 }
             }
-            2004 => self.modes.bracketed_paste = on,
+            2004 => {
+                self.modes.bracketed_paste = on;
+                if on { self.input_started() } else { self.input_stopped() }
+            }
             2026 => self.set_sync(on),
             2031 => self.modes.color_scheme_reports = on,
             2048 => {

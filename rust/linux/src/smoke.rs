@@ -1,6 +1,6 @@
 //! Prueba automática: usa la interfaz real con procesos y repositorios reales, y guarda capturas.
 use crate::panel::PrState;
-use crate::view::TerminalView;
+use crate::view::{TerminalView, CLICKS, SETTLE};
 use crate::window::Tab;
 use crate::{ui, App};
 use antterm_core::git::pr;
@@ -107,6 +107,8 @@ async fn terminal(t: &Test) {
     t.check("y enseña el resultado", v.session().with(|t| (0..t.rows()).any(|y| t.line(t.view_top() + y).is_some_and(|l| l.text() == "399999"))));
     t.shot("2-busqueda").await;
     v.end_search();
+    partial(t, &v).await;
+    follow(t, &v).await;
 
     v.session().with(|t| {
         t.clear_all();
@@ -179,6 +181,362 @@ async fn terminal(t: &Test) {
     t.check("Ctrl+Mayús+T abre pestaña", find(CTRL | SHIFT, Key::Char('t'), Some('T')).as_deref() == Some("new_tab"));
     t.check("Ctrl y + con Mayús agranda", find(CTRL | SHIFT, Key::Char('='), Some('+')).as_deref() == Some("increase_font_size:1"));
     t.check("Ctrl+C llega al programa", find(CTRL, Key::Char('c'), Some('C')).is_none());
+}
+
+fn end(v: &TerminalView) -> bool {
+    v.session().with(|t| t.at_bottom())
+}
+fn feed(v: &TerminalView, s: &str) {
+    v.session().with(|t| t.feed(s.as_bytes()))
+}
+/// Primera línea visible y los píxeles que le faltan por arriba.
+fn top(v: &TerminalView) -> (usize, i32) {
+    v.session().with(|t| t.layout().rows.first().map_or((0, 0), |r| (r.line, -r.y)))
+}
+const TOUCH: gdk::ScrollUnit = gdk::ScrollUnit::Surface;
+const NONE: gdk::ModifierType = gdk::ModifierType::empty();
+/// Mueve la vista como un trackpad, en píxeles físicos; `n > 0`, hacia lo antiguo.
+fn touch(v: &TerminalView, n: i32) {
+    v.scroll(-n as f64 / v.font().scale, TOUCH, NONE)
+}
+async fn pause(d: Duration) {
+    glib::timeout_future(d).await
+}
+/// Fotograma del panel en píxeles físicos, sin la marca de posición, y su ancho.
+fn pixels(v: &TerminalView) -> (Vec<u32>, usize) {
+    let (s, snap) = (v.font().scale, gtk::Snapshot::new());
+    snap.scale(s as f32, s as f32);
+    v.draw(&snap);
+    let (w, h) = ((v.width() as f64 * s) as usize, (v.height() as f64 * s) as usize);
+    let area = graphene::Rect::new(0.0, 0.0, w as f32, h as f32);
+    let texture = v.native().unwrap().renderer().unwrap().render_texture(snap.to_node().unwrap(), Some(&area));
+    let mut bytes = vec![0; w * h * 4];
+    texture.download(&mut bytes, w * 4);
+    let keep = w - (8.0 * s).ceil() as usize;
+    (bytes.chunks_exact(w * 4).flat_map(|r| r[..keep * 4].chunks_exact(4).map(|p| u32::from_ne_bytes(p.try_into().unwrap()))).collect(), keep)
+}
+/// El mismo dibujo. Según la altura, el redondeo de la tarjeta gráfica cambia algún tono en una unidad.
+fn alike(a: &[u32], b: &[u32]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| a == b || (0..32).step_by(8).all(|n| (a >> n & 0xFF).abs_diff(b >> n & 0xFF) <= 1))
+}
+/// Texto que selecciona un doble clic a esa altura de la rejilla.
+fn word_at(v: &TerminalView, y: i32) -> String {
+    let (f, c) = (v.font(), v.config());
+    let p = (c.padding_x + f.cell().0 * 1.5, (((c.padding_y * f.scale).round() + y as f64) + 0.5) / f.scale);
+    for _ in 0..2 {
+        v.mouse_down(1, p, NONE);
+        v.mouse_up(NONE)
+    }
+    v.session().with(|t| t.selection.take().and_then(|s| { t.selection = Some(s); t.selected_text() })).unwrap_or_default()
+}
+/// Contenido con todo lo que puede sobresalir de una fila.
+fn fill(v: &TerminalView, n: usize) {
+    let rows: String = (0..n).map(|i| format!("\r\nf{i}Ágj │┃╲⣿█ \x1b[4{}mfondo\x1b[0m \x1b[4:3mondas\x1b[0m \x1b[9mtacha\x1b[0m 日本", i % 8)).collect();
+    feed(v, &rows)
+}
+
+/// Filas a medias: dibujo, recorte, clics y filas guardadas.
+async fn partial(t: &Test, v: &TerminalView) {
+    let ch = v.font().ch;
+    let (rows, pad) = (v.grid().1, (v.config().padding_y * v.font().scale).round() as usize);
+    v.session().with(|t| t.clear_all());
+    fill(v, 300);
+    v.session().with(|t| {
+        t.scroll_view(50);
+        let l = t.view_top();
+        t.selection = Some(Selection::new(GridPoint::new(l + 1, 3), GridPoint::new(l + rows - 2, 9)))
+    });
+    let (whole, w) = pixels(v);
+    let blank = whole[0];
+    let area = rows * ch as usize;
+    // Parte de un fotograma dentro de la rejilla, por filas de píxeles.
+    let part = |p: &[u32], from: usize, n: usize| p[(pad + from) * w..(pad + from + n) * w].to_vec();
+    let (mut moved, mut clean) = (true, true);
+    let mut n = 0;
+    for step in [1, 4, ch - 6] {
+        n += step as usize;
+        touch(v, step);
+        let (now, _) = pixels(v);
+        moved &= alike(&part(&now, n, area - n), &part(&whole, 0, area - n));
+        clean &= now[..pad * w].iter().chain(&now[(pad + area) * w..]).all(|p| *p == blank);
+        if n == 5 {
+            let (first, last) = v.session().with(|t| {
+                let l = t.layout();
+                let text = |r: &RowSpot| t.line(r.line).map_or(String::new(), |l| l.text());
+                (text(&l.rows[0]), text(l.rows.last().unwrap()))
+            });
+            let old = v.session().with(|t| t.selection);
+            let (a, b) = (word_at(v, 0), word_at(v, area as i32 - 1));
+            t.check("los clics en las filas cortadas dan en su texto", a.len() > 2 && b.len() > 2 && a != b && first.starts_with(&a) && last.starts_with(&b));
+            t.check("la fila de abajo empieza donde se dibuja", word_at(v, 5) != word_at(v, 4));
+            v.session().with(|t| t.selection = old)
+        }
+    }
+    t.check("a medias se ve lo mismo, corrido unos píxeles", moved);
+    t.check("nada sobre los márgenes", clean);
+    touch(v, 1);
+    let upper = pixels(v).0;
+    touch(v, 5 - ch);
+    let row = ch as usize;
+    t.check("la fila cortada enseña su parte", alike(&part(&pixels(v).0, 0, area - row), &part(&upper, row - 5, area - row)));
+
+    // Lo guardado tiene que dar el mismo dibujo que hacerlo de nuevo.
+    let same = |name: &str, change: &dyn Fn()| {
+        let before = pixels(v).0;
+        change();
+        let cached = pixels(v).0;
+        v.forget_rows();
+        t.check(&format!("se redibuja al cambiar {name}"), cached != before && cached == pixels(v).0)
+    };
+    same("la selección", &|| v.session().with(|t| t.selection = None));
+    same("el texto", &|| {
+        v.session().with(|t| t.scroll_to_bottom());
+        pixels(v);
+        feed(v, "\x1b[5;1Hcambiado")
+    });
+    // Lejos del final: al cambiar de tamaño, el shell vuelve a escribir su prompt.
+    v.session().with(|t| t.scroll_view(100));
+    let plain = (*t.app.config()).clone();
+    same("el tema", &|| t.app.reload(Config::parse("theme = ant-light")));
+    t.app.reload(plain);
+    same("la letra", &|| t.app.perform("increase_font_size:2"));
+    let step = v.session().with(|t| t.layout().rows.windows(2).all(|r| r[1].y - r[0].y == v.font().ch));
+    t.check("las filas miden lo que la letra", step && v.font().ch != ch);
+    t.app.perform("reset_font_size");
+    for _ in 0..40 {
+        touch(v, 5 * ch + 3);
+        pixels(v);
+    }
+    let at = v.session().with(|t| t.line(t.view_top() + 2).map_or(String::new(), |l| l.text()));
+    let before = pixels(v).0;
+    t.app.perform("start_search");
+    v.search_entry().expect("sin buscador").set_text(at.split_inclusive('Á').next().unwrap());
+    t.until("busca una fila que ya se ve", || v.match_count() == 1).await;
+    let found = pixels(v).0;
+    v.end_search();
+    t.check("se redibuja al encontrar y al dejar de buscar", found != before && pixels(v).0 == before);
+    let kept = v.forget_rows();
+    t.check("las filas guardadas no se acumulan", kept > rows && kept <= 3 * rows + 2);
+    v.session().with(|t| {
+        t.selection = None;
+        t.scroll_to_bottom()
+    })
+}
+
+/// Píxeles que faltan para el final.
+fn left(v: &TerminalView) -> i64 {
+    let area = v.grid().1 as i64 * v.font().ch as i64;
+    v.session().with(|t| t.layout().scroll.map_or(0, |(above, total)| total - area - above))
+}
+/// Lo que recorre la inercia, cómo se interrumpe y qué pasa después.
+async fn glides(t: &Test, v: &TerminalView) {
+    let (ch, scale) = (v.font().ch as i64, v.font().scale);
+    let settled = SETTLE + Duration::from_millis(200);
+    // La distancia la fija la velocidad, no los fotogramas: se repite con el hilo ocupado, que deja pasar muy pocos.
+    let mut far = [0; 2];
+    for (n, busy) in [false, true].into_iter().enumerate() {
+        v.session().with(|t| {
+            t.scroll_to_bottom();
+            t.scroll_view(20)
+        });
+        let load = busy.then(|| {
+            glib::timeout_add_local(Duration::from_millis(140), || {
+                std::thread::sleep(Duration::from_millis(110));
+                glib::ControlFlow::Continue
+            })
+        });
+        let from = left(v);
+        v.glide(-800.0);
+        pause(Duration::from_millis(1800)).await;
+        if let Some(l) = load {
+            l.remove()
+        }
+        far[n] = left(v) - from
+    }
+    let whole = (800.0 / 4.0 * scale) as i64;
+    t.check(&format!("la inercia recorre lo mismo con pocos fotogramas: {far:?} de {whole}"), far.iter().all(|f| (whole - 5..=whole + 1).contains(f)));
+
+    // Parada en la última fila, no puede dejar la vista a unos píxeles del final.
+    let ways: [(&str, &dyn Fn()); 5] = [
+        ("un botón que no selecciona", &|| {
+            v.mouse_down(9, (60.0, 160.0), NONE);
+            v.mouse_up(NONE)
+        }),
+        ("el zoom", &|| t.app.perform("increase_font_size:1")),
+        ("una fracción de paso de la rueda", &|| v.scroll(0.1, gdk::ScrollUnit::Wheel, NONE)),
+        ("un resultado de búsqueda", &|| t.app.perform("navigate_search:previous")),
+        ("otra inercia que no llega a moverse", &|| v.glide(0.0)),
+    ];
+    for (name, stop) in ways {
+        v.session().with(|t| t.scroll_to_bottom());
+        if name.contains("búsqueda") {
+            feed(v, "\r\ncasi-al-final");
+            fill(v, 9);
+            t.app.perform("start_search");
+            v.search_entry().expect("sin buscador").set_text("casi-al-final");
+            t.until("busca una fila del final", || v.match_count() == 1).await;
+            v.session().with(|t| t.scroll_to_bottom())
+        }
+        touch(v, 4 * ch as i32);
+        v.glide((4 * ch - 8) as f64 * 4.0 / scale);
+        let limit = Instant::now() + Duration::from_secs(3);
+        while left(v) >= ch && Instant::now() < limit {
+            pause(Duration::from_millis(4)).await
+        }
+        let before = left(v);
+        stop();
+        let stopped = left(v);
+        pause(settled).await;
+        t.check(&format!("si {name} corta la inercia en la última fila, vuelve al final"), before > 0 && before < ch && stopped > 0 && end(v));
+        v.end_search();
+        t.app.perform("reset_font_size")
+    }
+    v.scroll(-0.1, gdk::ScrollUnit::Wheel, NONE);
+
+    // Ir a un sitio concreto manda sobre la inercia, aunque no haga falta moverse.
+    v.session().with(|t| t.scroll_to_bottom());
+    feed(v, "\r\nsolo-una-vez");
+    fill(v, 25);
+    v.session().with(|t| t.scroll_view(5));
+    t.app.perform("start_search");
+    v.search_entry().expect("sin buscador").set_text("solo-una-vez");
+    t.until("busca una fila a la vista", || v.match_count() == 1).await;
+    touch(v, 5);
+    v.glide(-1500.0);
+    pause(Duration::from_millis(40)).await;
+    t.app.perform("navigate_search:previous");
+    let at = top(v);
+    pause(settled).await;
+    t.check("la inercia no se lleva el resultado de la búsqueda", top(v) == at && !end(v));
+    v.end_search();
+    v.session().with(|t| t.scroll_view(isize::MAX / 2));
+    touch(v, -5 * ch as i32 - 5);
+    v.glide(800.0);
+    pause(Duration::from_millis(40)).await;
+    t.app.perform("scroll_to_top");
+    let at = top(v);
+    pause(settled).await;
+    t.check("ni la vista del principio", top(v) == at && at.1 == 0);
+    v.session().with(|t| {
+        t.scroll_to_bottom();
+        t.scroll_view(30)
+    })
+}
+/// Cuándo vuelve la vista al final y cuándo no.
+async fn follow(t: &Test, v: &TerminalView) {
+    let ch = v.font().ch;
+    let settled = SETTLE + Duration::from_millis(150);
+    touch(v, 5);
+    v.follow_soon(SETTLE);
+    t.check("un roce mueve la vista", !end(v));
+    pause(settled).await;
+    t.check("y vuelve al final", end(v));
+
+    touch(v, 5);
+    let at = top(v);
+    fill(v, 40);
+    pause(settled).await;
+    t.check("la salida no arrastra la vista durante el gesto", top(v) == at && !end(v));
+    v.follow_soon(SETTLE);
+    pause(settled).await;
+    t.check("un roce mientras llega salida vuelve al final", end(v));
+
+    touch(v, 2 * ch + 5);
+    v.follow_soon(SETTLE);
+    fill(v, 200);
+    let at = top(v);
+    pause(settled).await;
+    t.check("quien se aleja más de una fila se queda", top(v) == at);
+    touch(v, -4 * ch);
+    v.follow_soon(SETTLE);
+    pause(settled).await;
+    t.check("bajar por la salida nueva no salta nada", top(v) == (at.0 + 4, at.1));
+    v.scroll(1.0, gdk::ScrollUnit::Wheel, NONE);
+    t.check("la rueda por pasos baja tres filas", top(v) == (at.0 + 7, at.1));
+
+    v.glide(-1500.0);
+    let at = top(v);
+    t.until("la inercia sigue el movimiento", || top(v).0 + 3 < at.0).await;
+    v.mouse_down(1, (60.0, 60.0), NONE);
+    v.mouse_up(NONE);
+    let at = top(v);
+    pause(Duration::from_millis(100)).await;
+    t.check("y un clic la detiene", top(v) == at);
+    pause(CLICKS + Duration::from_millis(150)).await;
+    t.check("lejos del final se queda donde la paró el clic", top(v) == at);
+    glides(t, v).await;
+    v.glide(60_000.0);
+    t.until("la inercia que llega al final se queda en él", || end(v)).await;
+    touch(v, 5);
+    v.follow_soon(SETTLE);
+    v.glide(-40.0);
+    pause(settled).await;
+    t.check("un roce no lleva inercia", end(v));
+    for (n, name) in [(1, "1 píxel"), (ch / 2 - 1, "casi media fila")] {
+        touch(v, n);
+        v.follow_soon(SETTLE);
+        v.glide(-1500.0);
+        fill(v, 40);
+        pause(settled).await;
+        t.check(&format!("un roce de {name} no lleva inercia por rápido que sea"), end(v));
+        v.session().with(|t| t.scroll_to_bottom())
+    }
+    touch(v, ch / 2 + 1);
+    v.follow_soon(SETTLE);
+    v.glide(-1500.0);
+    pause(Duration::from_millis(1600)).await;
+    t.check("un gesto corto y rápido desde el final sí", !end(v) && left(v) > 5 * ch as i64);
+    v.session().with(|t| t.scroll_to_bottom());
+
+    // Con el botón pulsado
+    touch(v, 5);
+    v.follow_soon(SETTLE);
+    let at = top(v);
+    v.mouse_down(1, (60.0, 160.0), NONE);
+    pause(settled).await;
+    t.check("no vuelve con el botón pulsado", top(v) == at);
+    v.mouse_up(NONE);
+    pause(CLICKS - Duration::from_millis(100)).await;
+    t.check("tras un clic espera por si viene otro", top(v) == at);
+    pause(Duration::from_millis(250)).await;
+    t.check("y después vuelve", end(v));
+
+    touch(v, 5);
+    fill(v, 40);
+    let at = top(v);
+    v.mouse_down(1, (60.0, 160.0), NONE);
+    v.mouse_dragged((160.0, 160.0), NONE);
+    v.mouse_up(NONE);
+    pause(settled).await;
+    t.check("lo seleccionado tras un roce se queda a la vista", top(v) == at && v.session().with(|t| t.selected_text().is_some()));
+
+    v.session().with(|t| t.scroll_to_bottom());
+    feed(v, "\x1b[2J\x1b[H\x1b]8;;prueba:x\x07enlace\x1b]8;;\x07");
+    touch(v, 5);
+    v.session().with(|t| t.selection = Some(Selection::new(GridPoint::new(t.first_abs(), 0), GridPoint::new(t.first_abs(), 5))));
+    feed(v, &format!("\x1b[{};1H", v.grid().1));
+    fill(v, 20);
+    v.mouse_down(1, (20.0, v.config().padding_y + 8.0), gdk::ModifierType::CONTROL_MASK);
+    v.mouse_up(NONE);
+    v.follow_soon(SETTLE);
+    pause(settled).await;
+    t.check("abrir un enlace con algo seleccionado no retiene la vista", end(v) && v.session().with(|t| t.selection.is_some()));
+
+    // Un programa pide el ratón a mitad de una selección.
+    v.mouse_down(1, (60.0, 160.0), NONE);
+    feed(v, "\x1b[?1000h");
+    v.mouse_down(3, (60.0, 160.0), NONE);
+    v.mouse_up(NONE);
+    touch(v, 5 * ch);
+    t.check("con un programa que usa el ratón la vista no se mueve", end(v));
+    feed(v, "\x1b[?1000l");
+    touch(v, 5);
+    v.follow_soon(SETTLE);
+    pause(settled).await;
+    t.check("al soltar siempre acaba la selección", end(v));
+    // El shell recibió los clics como texto.
+    v.send_text("\x03");
+    pause(Duration::from_millis(200)).await
 }
 
 async fn git(t: &Test) {

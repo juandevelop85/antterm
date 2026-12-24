@@ -16,6 +16,8 @@ pub const WIDE_HEAD: u16 = 1 << 8;
 pub const SPACER: u16 = 1 << 9;
 /// Hueco al final de línea porque el carácter ancho no cabía.
 pub const SPACER_HEAD: u16 = 1 << 13;
+/// Lo añadió zsh a una salida sin salto final: no se copia con ella.
+pub(crate) const EOL_MARK: u16 = 1 << 14;
 const UL_SHIFT: u16 = 10;
 const UL_MASK: u16 = 7 << UL_SHIFT;
 

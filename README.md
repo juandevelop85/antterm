@@ -233,8 +233,8 @@ Tools/test-linux.sh
 Necesita Podman. La primera vez crea una imagen a partir de `rust:slim` con paquetes de Debian ([linux/Containerfile](linux/Containerfile)). Ejecuta tres grupos y guarda capturas en `build/pruebas-linux`:
 
 - **Motor:** las mismas 79 pruebas que en macOS. La de Neovim se omite si no está instalado, como en ese contenedor.
-- **App por dentro:** 68 comprobaciones de terminal, pestañas, divisiones y panel Git, con repositorios temporales y un `gh` simulado.
-- **Teclado y ratón:** 24 comprobaciones con un teclado y un ratón virtuales en un escritorio Wayland (sway) sin pantalla.
+- **App por dentro:** 113 comprobaciones, a escala 1 y 1,25, de terminal, desplazamiento, pestañas, divisiones y panel Git, con repositorios temporales y un `gh` simulado.
+- **Teclado y ratón:** 51 comprobaciones con un teclado, un ratón y un trackpad virtuales en un escritorio Wayland (sway) sin pantalla.
 
 Para construir el paquete Nix en un contenedor y pasar los dos últimos grupos con el resultado (capturas en `build/pruebas-nix`):
 

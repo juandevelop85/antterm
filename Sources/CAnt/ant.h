@@ -26,6 +26,8 @@ typedef struct {
 } AntState;
 typedef struct { uint32_t foreground, background, cursor; bool has_cursor; uint32_t palette[256]; } AntColors;
 typedef struct { uint8_t kind, mods, action; uint32_t value, shifted; } AntKey;
+// kind: 0 celda, 1 cabecera (card y col), 2 separación (la celda más cercana).
+typedef struct { uint8_t kind; uint32_t card; int64_t line, col; } AntHit;
 typedef void (*AntOnEvent)(void *ctx, uint8_t kind, const uint8_t *text, size_t len);
 
 // Terminal
@@ -56,6 +58,7 @@ AntBuf ant_term_text_in(const AntTerminal *t, const AntSelection *s);
 AntBuf ant_term_selected_text(const AntTerminal *t);
 AntSelection ant_term_word(const AntTerminal *t, int64_t line, int64_t col);
 AntSelection ant_term_logical_line(const AntTerminal *t, int64_t line, int64_t col);
+bool ant_term_selected_columns(const AntTerminal *t, const AntSelection *s, int64_t line, size_t *from, size_t *to); // ambas incluidas
 void ant_term_select_all(AntTerminal *t);
 AntBuf ant_term_search(const AntTerminal *t, const uint8_t *_Nullable p, size_t n);
 AntBuf ant_term_responses(AntTerminal *t);
@@ -63,6 +66,26 @@ void ant_term_events(AntTerminal *t, void *ctx, AntOnEvent f);
 AntBuf ant_term_encode(const AntTerminal *t, const AntKey *k, const uint8_t *_Nullable text, size_t n);
 AntBuf ant_term_encode_mouse(const AntTerminal *t, uint8_t kind, uint32_t button, uint8_t mods, int64_t x, int64_t y, int64_t px, int64_t py);
 AntBuf ant_term_encode_paste(const AntTerminal *t, const uint8_t *_Nullable p, size_t n);
+
+// Disposición y tarjetas. Las alturas son píxeles físicos desde el borde superior de la rejilla.
+void ant_term_set_metrics(AntTerminal *t, int32_t cell, int32_t header, int32_t gap);
+AntBuf ant_term_layout(const AntTerminal *t);
+AntHit ant_term_hit(const AntTerminal *t, size_t col, int32_t y);
+void ant_term_screen_cell(const AntTerminal *t, size_t col, int32_t y, size_t *x, size_t *row);
+void ant_term_cursor_at_end(const AntTerminal *t, int32_t *x, int32_t *y);
+void ant_term_scroll_px(AntTerminal *t, int64_t delta);
+bool ant_term_at_bottom(const AntTerminal *t);
+bool ant_term_should_follow(const AntTerminal *t);
+void ant_term_keep_view(AntTerminal *t);
+void ant_term_enable_cards(AntTerminal *t, const uint8_t *_Nullable key, size_t n);
+void ant_term_set_cards_visible(AntTerminal *t, bool on);
+AntBuf ant_term_card_header(const AntTerminal *t, uint32_t id, bool buttons);
+AntBuf ant_term_card_text(const AntTerminal *t, uint32_t id, uint8_t action);
+bool ant_term_can_repeat(const AntTerminal *t, uint32_t id);
+int64_t ant_term_step_card(const AntTerminal *t, int64_t from, ptrdiff_t delta); // -1: ninguna
+void ant_term_reveal_card(AntTerminal *t, uint32_t id);
+double ant_term_next_tick(const AntTerminal *t); // segundos; -1: nada en marcha
+AntBuf ant_term_accessible_text(const AntTerminal *t);
 
 // Sesión. Los avisos llegan desde el hilo lector; release es la última llamada.
 typedef struct {
