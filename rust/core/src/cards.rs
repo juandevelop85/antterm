@@ -1,5 +1,5 @@
 //! Tarjetas de comandos: tramos contiguos de la pantalla principal y su historial, marcados por el shell con OSC 133.
-use crate::cell::{Line, SPACER, SPACER_HEAD};
+use crate::cell::{Line, SPACER, SPACER_HEAD, WIDE_HEAD};
 use crate::parser::percent_decode;
 use crate::selection::GridPoint;
 use crate::terminal::Terminal;
@@ -31,6 +31,7 @@ pub struct Card {
     /// Fila del cursor al llegar C.
     pub output: Option<usize>,
     pub command: Option<String>,
+    /// Carpeta en la que se mostró el prompt o, si cambió después, en la que se ejecutó el comando.
     pub directory: String,
     pub branch: Option<String>,
     pub started: Option<Instant>,
@@ -70,7 +71,7 @@ impl Card {
 fn input_row(p: GridPoint, cols: usize) -> usize {
     p.line + (p.col >= cols) as usize
 }
-fn is_empty(l: &Line) -> bool {
+pub(crate) fn is_empty(l: &Line) -> bool {
     l.cells.iter().all(|c| c.cp == 0 || c.cp == 32)
 }
 
@@ -89,6 +90,8 @@ pub(crate) struct Cards {
     next_id: u32,
     /// Última carpeta recibida por OSC 7.
     pub directory: String,
+    /// Tarjetas cuya rama debe buscar la sesión.
+    lookups: Vec<u32>,
     /// Vacía hasta `enable_cards`; después cubre todas las líneas de la pantalla principal.
     list: VecDeque<Card>,
     /// Escribir por encima de esta línea obliga a revisar la tarjeta actual.
@@ -129,6 +132,30 @@ impl Terminal {
     }
     pub fn card(&self, id: u32) -> Option<&Card> {
         self.cards.list.iter().rfind(|c| c.id == id)
+    }
+    pub(crate) fn card_mut(&mut self, id: u32) -> Option<&mut Card> {
+        self.cards.list.iter_mut().rfind(|c| c.id == id)
+    }
+    /// Tarjetas cuya rama hay que buscar, con su carpeta. Se vacía al llamarla.
+    pub(crate) fn take_lookups(&mut self) -> Vec<(u32, String)> {
+        let mut ids = std::mem::take(&mut self.cards.lookups);
+        ids.dedup();
+        ids.into_iter().filter_map(|id| self.card(id).filter(|c| c.state != Loose).map(|c| (id, c.directory.clone()))).collect()
+    }
+    /// Guarda la rama encontrada en `directory`, si la tarjeta sigue en ella. `true` si cambia una cabecera visible.
+    pub(crate) fn set_branch(&mut self, id: u32, directory: &str, branch: Option<String>) -> bool {
+        let Some(c) = self.card_mut(id).filter(|c| c.directory == directory && c.branch != branch) else { return false };
+        c.branch = branch;
+        matches!(c.state, Running | Done)
+    }
+    /// La tarjeta actual está en la última carpeta recibida: hay que buscar su rama.
+    fn request_branch(&mut self) {
+        let Some(c) = self.cards.list.back_mut() else { return };
+        c.directory.clone_from(&self.cards.directory);
+        c.branch = None;
+        if !c.directory.is_empty() {
+            self.cards.lookups.push(c.id)
+        }
     }
     /// Tarjeta de una línea de la pantalla principal.
     pub fn card_at(&self, line: usize) -> Option<&Card> {
@@ -176,6 +203,55 @@ impl Terminal {
             p = GridPoint::new(p.line + 1, 0)
         }
     }
+    /// Posición del cursor; tras llenar la fila, la columna es `cols`.
+    pub(crate) fn cursor_point(&self) -> GridPoint {
+        GridPoint::new(self.screen_top() + self.cur.y, self.cur.x + self.cur.pending_wrap as usize)
+    }
+    /// Lee el comando de la pantalla si ocupa una sola línea lógica, justo encima del cursor.
+    /// En la duda, `None`: «Repetir» escribiría otra cosa.
+    fn read_command(&self, c: &Card) -> Option<String> {
+        let input = c.input?;
+        let first = input_row(input, self.cols);
+        let mut p = GridPoint::new(first, if first == input.line { input.col } else { 0 });
+        let mut text = String::new();
+        // Hueco sin escribir tras el comando, texto después de él y última columna escrita de la línea.
+        let (mut gap, mut after, mut end) = (false, false, 0);
+        // Un tabulador acaba siempre en una de estas columnas, y se ve como espacios o como celdas sin escribir.
+        let stop = |x: usize| x % 8 == 0 || self.tabs.get(x) == Some(&true) || x + 1 == self.cols;
+        let (mut blank, mut crossed, mut tab) = (false, false, false);
+        loop {
+            let l = self.line(p.line)?;
+            for (x, cell) in l.cells.iter().enumerate().skip(p.col).filter(|(_, c)| !c.has(SPACER | SPACER_HEAD)) {
+                let written = cell.cp != 0 && cell.cp != 32;
+                if !gap {
+                    crossed |= blank && stop(x);
+                    tab |= written && crossed;
+                    (blank, crossed) = (!written, crossed && !written)
+                } else if blank && cell.cp != 0 {
+                    // Fin del hueco.
+                    tab |= stop(x);
+                    blank = false
+                }
+                gap |= cell.cp == 0;
+                if written {
+                    after |= gap;
+                    end = x + 1 + cell.has(WIDE_HEAD) as usize
+                }
+                if !gap {
+                    cell.push_text(&mut text)
+                }
+            }
+            if !l.wrapped {
+                break;
+            }
+            p = GridPoint::new(p.line + 1, 0)
+        }
+        text.truncate(text.trim_end_matches(' ').len());
+        // La parte derecha del prompt acaba en el borde o a una columna de él.
+        let at_edge = end + 1 >= self.cols;
+        let unsure = tab || if after { !at_edge } else { at_edge && text.contains("  ") };
+        (p.line + 1 == self.screen_top() + self.cur.y && !unsure && !text.trim().is_empty() && shown_as_typed(&text)).then_some(text)
+    }
     /// El shell terminó: para el tiempo de la tarjeta en marcha.
     pub fn finish_cards(&mut self) {
         if let Some(c) = self.cards.list.back_mut().filter(|c| c.state == Running) {
@@ -185,8 +261,8 @@ impl Terminal {
 
     // --- Marcas
 
-    /// `A|B|C|D ; k=clave [; cmd=texto] [; url=texto] [; e=código]`
-    pub(crate) fn shell_mark(&mut self, arg: &str) {
+    /// `A|B|C|D ; k=clave [; cmd=texto] [; url=texto] [; e=código]`. `dropped`: a la marca le faltan controles.
+    pub(crate) fn shell_mark(&mut self, arg: &str, dropped: bool) {
         let (kind, mut rest) = arg.split_once(';').unwrap_or((arg, ""));
         let (mut key, mut command, mut status) = (None, None, None);
         while !rest.is_empty() {
@@ -220,7 +296,11 @@ impl Terminal {
                 self.prompt_mark()
             }
             "B" => self.input_mark(),
-            "C" => self.run_mark(command),
+            "C" => {
+                // Un byte que no es UTF-8 llega aquí como U+FFFD: ese comando no se puede repetir igual.
+                let exact = |s: &String| !dropped && !s.contains('\u{FFFD}');
+                self.run_mark(command.map(|s| Some(s).filter(exact)))
+            }
             "D" => self.done_mark(status),
             _ => {}
         }
@@ -276,10 +356,12 @@ impl Terminal {
         }
         let start = self.cut_cards(start);
         self.unwrap_above(y);
-        self.cards.push(Writing, start, y)
+        self.cards.push(Writing, start, y);
+        // Con el prompt y no al ejecutar: el propio comando puede cambiar la rama.
+        self.request_branch()
     }
     fn input_mark(&mut self) {
-        let p = GridPoint::new(self.screen_top() + self.cur.y, self.cur.x + self.cur.pending_wrap as usize);
+        let p = self.cursor_point();
         if self.cards.list.back().is_some_and(|c| c.state != Writing || p.line < c.prompt) {
             self.prompt_mark() // falta A
         }
@@ -288,21 +370,20 @@ impl Terminal {
             c.input = Some(p)
         }
     }
-    fn run_mark(&mut self, command: Option<String>) {
+    /// `command`: `None` si la marca no lo trae; `Some(None)` si lo trae pero no se puede reproducir.
+    fn run_mark(&mut self, command: Option<Option<String>>) {
         if !self.cards.has_input {
             self.cards.broken = true;
             return;
         }
         let (y, cols) = (self.screen_top() + self.cur.y, self.cols);
-        let directory = self.cards.directory.clone();
         let Some(mut c) = self.cards.list.pop_back() else { return };
         if c.state != Writing {
             return self.cards.list.push_back(c);
         }
         c.state = Running;
         c.output = Some(y.max(c.first_shown(cols)));
-        c.command = command;
-        c.directory = directory;
+        c.command = command.unwrap_or_else(|| self.read_command(&c));
         c.started = Some(Instant::now());
         let end = self.find_command_end(&c);
         let mut tail = end.map_or(0, |p| p.line);
@@ -310,7 +391,11 @@ impl Terminal {
             tail += 1
         }
         c.set_command_end(end, tail + 1, cols);
-        self.cards.list.push_back(c)
+        let moved = c.directory != self.cards.directory;
+        self.cards.list.push_back(c);
+        if moved {
+            self.request_branch()
+        }
     }
     fn done_mark(&mut self, status: Option<i32>) {
         (self.cards.has_input, self.cards.fresh_line) = (false, true);
@@ -331,7 +416,7 @@ impl Terminal {
     // --- Seguimiento de las filas
 
     /// Línea absoluta de la primera fila de la pantalla principal.
-    fn screen_top(&self) -> usize {
+    pub(crate) fn screen_top(&self) -> usize {
         self.history.dropped + self.history.len()
     }
     /// Se va a escribir en la fila `y`.
@@ -501,6 +586,15 @@ impl Terminal {
         self.trim_cards();
         self.cards.update_guard()
     }
+}
+
+/// `false` si la pantalla puede enseñar algo distinto de lo escrito: controles como `^[`, bytes como `<00e9>`
+/// o un espacio final recortado que iba tras una barra invertida.
+fn shown_as_typed(s: &str) -> bool {
+    let caret = s.as_bytes().windows(2).any(|w| w[0] == b'^' && matches!(w[1], b'@'..=b'_' | b'?'));
+    let hex = |h: &str| h.len() >= 2 && h.bytes().all(|b| b.is_ascii_hexdigit());
+    let code = s.split('<').skip(1).any(|r| r.split_once('>').is_some_and(|(h, _)| hex(h)));
+    !caret && !code && !s.contains('\u{FFFD}') && !s.ends_with('\\')
 }
 
 /// Deshace el entrecomillado de shell de zsh `(q)` y bash `%q`: barra invertida, `'…'` y `$'…'`.

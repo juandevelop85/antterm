@@ -1,5 +1,6 @@
 use crate::cards::unquote;
 use crate::*;
+use std::time::{Duration, Instant};
 
 /// Cambia `<A>`, `<B>`, `<C:cmd>` y `<D:n>` por la marca con la clave de prueba.
 fn marks(t: &mut Terminal, s: &str) {
@@ -446,7 +447,7 @@ fn entrada_aleatoria() {
         (x >> 8) as usize % n
     };
     let pieces = [
-        "<A>", "<B>", "<C:ls>", "<C:abc abc>", "<D:0>", "<D:1>", "<A>$ <B>", "<A>$ <B>abc abc      hora\r\n<C:abc abc>", "<A>$ <B>ls\x1b[9Ghora y mas\r\n<C:ls>1\r\n2", "\r\n<C:ls>", "\r\n<D:0><A>dir\r\n$ <B>", "ls", "abc abc", "日",
+        "<A>", "<B>", "<C:ls>", "<C:abc abc>", "\r\n<C>", "<D:0>", "<D:1>", "<A>$ <B>", "<A>$ <B>abc abc      hora\r\n<C:abc abc>", "<A>$ <B>ls\x1b[9Ghora y mas\r\n<C:ls>1\r\n2", "\r\n<C:ls>", "\r\n<D:0><A>dir\r\n$ <B>", "ls", "abc abc", "日",
         "\u{301}", "\r\n", "\n", "\r", "0123456789", "\x1b[H", "\x1b[2J", "\x1b[3J", "\x1b[J", "\x1b[1J", "\x1b[K", "\x1b[A", "\x1b[3B", "\x1b[2L",
         "\x1b[2M", "\x1b[2S", "\x1b[T", "\x1bM", "\x1b[1;2r", "\x1b[2;4r", "\x1b[r", "\x1b7", "\x1b8", "\x1b[?1049h", "\x1b[?1049l", "\x1b[?1049l",
         "\x1b[?69h\x1b[2;4s", "\x1b[?69l", "\x1b[2;2H", "\x1b[4;1H", "\x1b[P", "\x1b[@", "\x1b#8", "\x1bc", "\x1b[41m", "\x1b[m",
@@ -461,6 +462,337 @@ fn entrada_aleatoria() {
             }
             check(&t);
             visible(&t);
+            if rnd(10) == 0 {
+                views(&mut t)
+            }
         }
     }
+}
+
+// --- Cabecera, textos y acciones
+
+fn secs(s: f64) -> Duration {
+    Duration::from_millis((s * 1000.0).round() as u64)
+}
+fn header_text(h: &Header) -> String {
+    let mut s = String::new();
+    h.cells.iter().filter(|c| !c.has(cell::SPACER)).for_each(|c| c.push_text(&mut s));
+    s
+}
+/// Un comando en `dir`, terminado con `status` tras `took` segundos, y el prompt siguiente vacío.
+fn done(cols: usize, dir: &str, branch: Option<&str>, status: i32, took: f64) -> (Terminal, u32) {
+    let mut t = term(cols, 10, &format!("\x1b]7;file://mac{dir}\x07<A>$ <B>npm test\r\n<C:npm test>mal\r\n<D:{status}><A>$ <B>"));
+    let id = t.cards().next().unwrap().id;
+    let c = t.card_mut(id).unwrap();
+    c.branch = branch.map(String::from);
+    c.duration = Some(secs(took));
+    (t, id)
+}
+/// Cabeceras, textos, selección y búsqueda de cualquier estado: sin pánicos y sin enseñar lo oculto.
+fn views(t: &mut Terminal) {
+    let now = Instant::now() + secs(5.0);
+    for id in t.cards().map(|c| c.id).collect::<Vec<_>>() {
+        let headed = t.card_header(id, true, now).inspect(|h| assert_eq!(h.cells.len(), t.cols())).is_some();
+        assert_eq!(headed, matches!(t.card(id).unwrap().state, Running | Done));
+        let command = t.card_text(id, CardAction::CopyCommand);
+        assert!(!t.can_repeat(id) || command.is_some());
+        t.card_text(id, CardAction::CopyAll);
+    }
+    let _ = (t.accessible_text(), t.next_tick(now));
+    if t.cards_active() {
+        let shown = |p: GridPoint| t.visible_columns(p.line).is_some_and(|(a, b)| (a..b).contains(&p.col));
+        assert!(t.search("a").iter().all(|m| shown(m.start) && shown(m.end)));
+        t.select_all();
+        let rows = visible(t).len();
+        assert!(t.selected_text().unwrap_or_default().trim_end().split('\n').count() <= rows.max(1));
+        t.selection = None
+    }
+}
+/// Izquierda y derecha de la cabecera, sin el hueco.
+fn sides(t: &Terminal, id: u32, buttons: bool) -> (String, String) {
+    let h = t.card_header(id, buttons, Instant::now()).unwrap();
+    assert_eq!(h.cells.len(), t.cols());
+    let s = header_text(&h);
+    let (a, b) = s.split_once("  ").unwrap_or((&s, ""));
+    (a.trim().into(), b.trim_start().into())
+}
+#[test]
+fn texto_de_la_duracion() {
+    let v = [0.34, 12.4, 125.0, 3780.0, 0.0, 59.99, 60.0, 3600.0].map(|s| duration_text(secs(s)));
+    assert_eq!(v, ["0,3 s", "12,4 s", "2 min 5 s", "1 h 3 min", "0,0 s", "59,9 s", "1 min 0 s", "1 h 0 min"]);
+}
+#[test]
+fn cabecera_de_cada_estado() {
+    let dir = format!("{}/tienda", session::home());
+    let suspended = 128 + libc::SIGTSTP;
+    for (status, took, right) in
+        [(1, 12.4, "Error 1 · 12,4 s"), (130, 3.0, "Interrumpido · 3,0 s"), (suspended, 5.0, "Suspendido · 5,0 s"), (0, 0.1, "0,1 s")]
+    {
+        let (t, id) = done(60, &dir, Some("main"), status, took);
+        assert_eq!(sides(&t, id, false), ("~/tienda · main".into(), right.into()));
+        let h = t.card_header(id, false, Instant::now()).unwrap();
+        assert!(h.buttons.is_empty() && h.cells.last().unwrap().cp == 's' as u32);
+        // Solo el fallo lleva color; lo demás, atenuado.
+        let red: String = h.cells.iter().filter(|c| c.fg == cell::indexed(1)).map(|c| c.text()).collect();
+        assert_eq!(red, if status == 1 { "Error 1" } else { "" });
+        assert!(h.cells.iter().all(|c| c.cp == 0 || c.has(cell::FAINT) != (c.fg == cell::indexed(1))));
+    }
+    // Sin carpeta ni código.
+    let mut t = term(30, 6, "<A>$ <B>x\r\n<C:x>y\r\n<A>$ <B>");
+    let id = t.cards().next().unwrap().id;
+    t.card_mut(id).unwrap().duration = Some(secs(2.0));
+    assert_eq!(header_text(&t.card_header(id, false, Instant::now()).unwrap()).trim(), "2,0 s");
+    // El prompt y el texto suelto no llevan cabecera.
+    let id = last(&t).id;
+    assert!(t.card_header(id, true, Instant::now()).is_none() && t.card_header(99, true, Instant::now()).is_none());
+}
+#[test]
+fn cabecera_en_marcha_y_siguiente_cambio() {
+    let mut t = term(40, 6, "<A>$ <B>x\r\n<C:x>");
+    let (id, start) = (last(&t).id, last(&t).started.unwrap());
+    let at = |t: &Terminal, s: f64| (header_text(&t.card_header(id, false, start + secs(s)).unwrap()).trim().to_string(), t.next_tick(start + secs(s)));
+    assert_eq!(at(&t, 0.25), ("".into(), Some(secs(0.75))));
+    assert_eq!(at(&t, 1.0), ("1 s".into(), Some(secs(1.0))));
+    assert_eq!(at(&t, 7.9), ("7 s".into(), Some(secs(0.1))));
+    assert_eq!(at(&t, 125.5), ("2 min 5 s".into(), Some(secs(0.5))));
+    assert_eq!(at(&t, 3785.5), ("1 h 3 min".into(), Some(secs(54.5))));
+    t.set_cards_visible(false);
+    assert_eq!(t.next_tick(start), None);
+    t.set_cards_visible(true);
+    marks(&mut t, "<D:0>");
+    assert_eq!(t.next_tick(start), None)
+}
+#[test]
+fn botones_de_la_cabecera() {
+    let dir = format!("{}/tienda", session::home());
+    let (mut t, id) = done(80, &dir, Some("main"), 1, 12.4);
+    assert_eq!(sides(&t, id, true), ("~/tienda · main".into(), "Copiar comando · Copiar salida · Repetir · Error 1 · 12,4 s".into()));
+    let h = t.card_header(id, true, Instant::now()).unwrap();
+    let names: Vec<(CardAction, String)> = h.buttons.iter().map(|b| (b.action, h.cells[b.from..b.to].iter().map(|c| c.text()).collect())).collect();
+    use CardAction::*;
+    assert_eq!(names, [(CopyCommand, "Copiar comando".into()), (CopyOutput, "Copiar salida".into()), (Repeat, "Repetir".into())]);
+    // Los tres o ninguno, según el sitio; antes se acorta la carpeta.
+    for cols in 1..100 {
+        t.resize(cols, 10);
+        let h = t.card_header(id, true, Instant::now()).unwrap();
+        assert_eq!((h.cells.len(), h.buttons.len()), (cols, if cols < 76 { 0 } else { 3 }), "{cols}");
+    }
+    // Solo se ofrece lo que se puede hacer.
+    let t = term(80, 6, "<A>$ <B>x\r\n<C:x>");
+    let h = t.card_header(last(&t).id, true, Instant::now()).unwrap();
+    assert_eq!(h.buttons.iter().map(|b| b.action).collect::<Vec<_>>(), [CopyCommand]);
+    assert_eq!(h.buttons[0].to, 80)
+}
+#[test]
+fn cabecera_con_poco_ancho() {
+    let dir = format!("{}/proyectos/tienda", session::home());
+    let (mut t, id) = done(60, &dir, Some("main"), 0, 0.1);
+    let mut left = |cols| {
+        t.resize(cols, 10);
+        sides(&t, id, false).0
+    };
+    assert_eq!(left(33), "~/proyectos/tienda · main");
+    assert_eq!(left(24), "…/tienda · main");
+    assert_eq!((left(21), left(20)), ("…tienda · main".into(), "…ienda · main".into()));
+    let (t, id) = done(16, &dir, Some("una-rama-muy-larga"), 1, 12.4);
+    assert_eq!(header_text(&t.card_header(id, false, Instant::now()).unwrap()), "Error 1 · 12,4 s");
+    let (t, id) = done(20, &dir, Some("una-rama-muy-larga"), 0, 0.1);
+    assert_eq!(header_text(&t.card_header(id, false, Instant::now()).unwrap()), "una-rama-muy…  0,1 s");
+}
+#[test]
+fn cabecera_siempre_del_mismo_ancho() {
+    for dir in ["/%1b%5b31m%00a%0ab%7f/%c2%9b", "/日本語/日本語日本語", "/cafe%cc%81/%cc%81", "/", "/a/", "/%e2%80%aeabc", "/%e2%80%8e%e2%80%8f%d8%9c", "/%ff%fe"] {
+        for branch in [None, Some("日本\u{7}"), Some("main")] {
+            for cols in 1..40 {
+                let (t, id) = done(cols, dir, branch, 1, 12.4);
+                for buttons in [false, true] {
+                    let h = t.card_header(id, buttons, Instant::now()).unwrap();
+                    assert_eq!(h.cells.len(), cols);
+                    assert!(!header_text(&h).chars().any(|c| c.is_control() || matches!(c, '\u{202e}' | '\u{200e}' | '\u{200f}' | '\u{61c}')));
+                    for (i, c) in h.cells.iter().enumerate() {
+                        assert_eq!(c.has(cell::WIDE_HEAD), h.cells.get(i + 1).is_some_and(|n| n.has(cell::SPACER)), "{dir} {cols}");
+                    }
+                }
+            }
+        }
+    }
+    let (t, id) = done(40, "/cafe%cc%81", None, 0, 0.1);
+    assert_eq!(sides(&t, id, false).0, "/cafe\u{301}");
+    // Una carpeta que solo empieza igual que la personal no se abrevia.
+    let dir = format!("{}x", session::home());
+    let (t, id) = done(200, &dir, None, 0, 0.1);
+    assert_eq!(sides(&t, id, false).0, dir)
+}
+#[test]
+fn copiar_salida_sin_cabecera_ni_prompt() {
+    use CardAction::*;
+    let mut t = term(12, 4, "<A>dir\r\n$ <B>ls -l\x1b[2;9Hhora\r\n<C:ls -l>\r\nuna línea larga  \r\n  dos\r\n\r\n<D:0>\r\n<A>dir\r\n$ <B>");
+    let id = t.cards().next().unwrap().id;
+    let all = |t: &Terminal| [CopyCommand, CopyOutput, Repeat, CopyAll].map(|a| t.card_text(id, a));
+    let want = ["ls -l", "\nuna línea larga\n  dos", "ls -l", "ls -l\n\nuna línea larga\n  dos"].map(|s| Some(s.to_string()));
+    assert_eq!(all(&t), want);
+    t.resize(5, 4);
+    assert_eq!(all(&t), want);
+    marks(&mut t, "\x1b[?1049h");
+    assert_eq!(all(&t), [None, None, None, None]);
+    // Sin salida, y el prompt actual no tiene nada que copiar.
+    let t = term(20, 6, "<A>$ <B>true\r\n<C:true><D:0><A>$ <B>");
+    let id = t.cards().next().unwrap().id;
+    assert_eq!((t.card_text(id, CopyOutput), t.card_text(id, CopyAll)), (None, Some("true".into())));
+    assert_eq!(t.card_text(last(&t).id, CopyAll), None)
+}
+#[test]
+fn seleccion_omite_lo_oculto() {
+    let mut t = term(20, 9, "<A>dir\r\n$ <B>ls\x1b[2;15Hhora\r\n<C:ls>uno\r\n\r\ndos\r\n<D:0><A>dir\r\n$ <B>pwd\r\n<C:pwd>/\r\n<D:0><A>dir\r\n$ <B>");
+    t.select_all();
+    assert_eq!(t.selected_text().unwrap().trim_end(), "ls\nuno\n\ndos\npwd\n/\ndir\n$");
+    // Acaba en filas ocultas: sin salto final.
+    let text = |t: &Terminal, a, b| t.text_in(&Selection::new(GridPoint::new(a, 0), GridPoint::new(b, 19)));
+    assert_eq!((text(&t, 4, 5), text(&t, 0, 0), text(&t, 5, 6)), ("dos".into(), "".into(), "pwd".into()));
+    t.set_cards_visible(false);
+    assert_eq!(text(&t, 4, 6), "dos\ndir\n$ pwd");
+    // La parte derecha bajó de fila: el comando y la salida no se pegan.
+    let mut t = term(30, 6, "<A>$ <B>\x1b[1;25Hhora\x1b[1;3Hls -l\r\n<C:ls -l>total 0");
+    t.resize(10, 6);
+    t.select_all();
+    assert_eq!(t.selected_text().unwrap().trim_end(), "ls -l\ntotal 0")
+}
+#[test]
+fn busqueda_omite_prompts() {
+    let mut t = term(30, 9, "<A>main\r\n$ <B>echo main\x1b[2;25Hmain\r\n<C:echo main>main\r\n<D:0><A>main\r\n$ <B>");
+    let lines = |t: &Terminal| t.search("main").iter().map(|m| (m.start.line, m.start.col)).collect::<Vec<_>>();
+    assert_eq!(lines(&t), [(1, 7), (2, 0), (3, 0)]);
+    t.set_cards_visible(false);
+    assert_eq!(lines(&t), [(0, 0), (1, 7), (1, 24), (2, 0), (3, 0)])
+}
+#[test]
+fn repetir_solo_con_prompt_vacio() {
+    let mut t = term(20, 9, "<A>$ <B>ls\r\n<C:ls>x\r\n");
+    let id = last(&t).id;
+    assert!(!t.can_repeat(id)); // en marcha
+    marks(&mut t, "<D:0><A>$ ");
+    assert!(!t.can_repeat(id)); // falta B
+    marks(&mut t, "<B>\x1b7\x1b[15Ghora\x1b8");
+    assert!(t.can_repeat(id) && !t.can_repeat(last(&t).id) && !t.can_repeat(99));
+    marks(&mut t, "g");
+    assert!(!t.can_repeat(id));
+    marks(&mut t, "\r\x1b[2C");
+    assert!(!t.can_repeat(id)); // cursor al principio de algo escrito
+    marks(&mut t, "\x1b[K g\r\x1b[2C");
+    assert!(!t.can_repeat(id));
+    marks(&mut t, "\x1b[K");
+    assert!(t.can_repeat(id));
+    marks(&mut t, "\x1b[?1049h");
+    assert!(!t.can_repeat(id));
+    // El prompt llena justo su fila; el cursor puede estar ya en la siguiente.
+    let mut t = term(4, 9, "<A>abc$<B>ls\r\n<C:ls><D:0><A>abc$<B>");
+    let id = t.cards().next().unwrap().id;
+    assert!(t.can_repeat(id));
+    marks(&mut t, " \r");
+    assert!(t.can_repeat(id));
+    // Varias líneas escritas, con la primera vacía o llena de espacios.
+    let mut t = term(8, 9, "<A>$ <B>ls\r\n<C:ls>x\r\n<D:0><A>$ <B>\x1b7\r\n> ls\x1b8");
+    let id = t.cards().next().unwrap().id;
+    assert!(!t.can_repeat(id));
+    marks(&mut t, "\x1b[J");
+    assert!(t.can_repeat(id));
+    marks(&mut t, "\x1b7         ls\x1b8");
+    assert!(!t.can_repeat(id));
+    // Comando desconocido.
+    let t = term(20, 9, "<A>$ <B>a\r\n> b\r\n<C>x\r\n<D:0><A>$ <B>");
+    assert!(!t.can_repeat(t.cards().next().unwrap().id))
+}
+#[test]
+fn repetir_varias_lineas_exige_pegado_delimitado() {
+    let repeat = |cmd: &str, paste: bool| {
+        let mut t = term(20, 9, &format!("<A>$ <B>\r\n<C:{cmd}>x\r\n<D:0><A>$ <B>"));
+        if paste {
+            t.feed(b"\x1b[?2004h")
+        }
+        let id = t.cards().next().unwrap().id;
+        t.can_repeat(id)
+    };
+    for cmd in ["a$'\\n'b", "a$'\\t'b"] {
+        assert!(!repeat(cmd, false) && repeat(cmd, true), "{cmd}");
+    }
+    // Al pegar se quitan estos controles: se escribiría otro comando.
+    assert!(!repeat("a$'\\e'b", false) && !repeat("a$'\\e'b", true));
+    assert!(repeat("ls", false) && repeat("ls", true))
+}
+#[test]
+fn comando_leido_de_la_pantalla() {
+    let read = |s: &str| last(&term(20, 9, s)).command.clone();
+    assert_eq!(read("<A>$ <B>ls  -l \r\n<C>x").as_deref(), Some("ls  -l"));
+    assert_eq!(read("<A>$ <B>echo 0123456789 日本 abc\r\n<C>x").as_deref(), Some("echo 0123456789 日本 abc"));
+    // La parte derecha se distingue por el hueco sin escribir y por llegar al borde.
+    assert_eq!(read("<A>$ <B>\x1b[1;16Hhora\x1b[1;3Hls\r\n<C>x").as_deref(), Some("ls"));
+    assert_eq!(read("<A>$ <B>\x1b[1;17Hhora\r\n<C>x"), None);
+    // En la duda, desconocido.
+    assert_eq!(read("<A>$ <B>\x1b[1;10Hhora\x1b[1;3Hls\r\n<C>x"), None);
+    assert_eq!(read("<A>$ <B>ls           hora\r\n<C>x"), None);
+    assert_eq!(read("<A>$ <B>for x\r\n> do\r\n<C>x"), None);
+    assert_eq!(read("<A>$ <B>!!\r\nls\r\n<C>x"), None);
+    assert_eq!(read("<A>$ <B>\r\n<C>x"), None);
+    assert_eq!(read("<A>$ <B>ls\x1b[H\x1b[2J\r\n<C>x"), None);
+    // Pudo ser un tabulador: sin escribir, escrito como espacios, mezclado con ellos o de una sola columna.
+    for s in ["echo a\tbcd", "echo a\tbcdefghijk", "a\tb\x1b[1;16Hhora", "a     bcd", "a      bcd", "abcde fg", "abc\t  \tde"] {
+        assert_eq!(read(&format!("<A>$ <B>{s}\r\n<C>x")), None, "{s:?}");
+    }
+    assert_eq!(read("<A>$ <B>a bc d\r\n<C>x").as_deref(), Some("a bc d"));
+    // Controles y bytes que el shell enseña de otra forma, y un espacio final que cambia el comando.
+    let raw = |s: &str| {
+        let mut t = term(20, 9, "<A>$ <B>");
+        t.feed(s.as_bytes());
+        marks(&mut t, "\r\n<C>x");
+        last(&t).command.clone()
+    };
+    for s in ["echo ^[[31m", "a^?", "a^@b", "a<00e9>", "a\u{FFFD}", "echo a\\ "] {
+        assert_eq!(raw(s), None, "{s:?}");
+    }
+    assert_eq!(raw("a^b <c>").as_deref(), Some("a^b <c>"))
+}
+#[test]
+fn comando_que_no_se_puede_reproducir() {
+    let command = |field: &[u8]| {
+        let mut t = term(40, 5, "<A>$ <B>rm x\r\n");
+        t.feed(&[b"\x1b]133;C;k=clave;", field, b"\x07"].concat());
+        assert_eq!(last(&t).state, Running);
+        last(&t).command.clone()
+    };
+    for bad in [&b"cmd=rm\\ $'\\351'"[..], b"cmd=rm\\ \xe9", b"url=rm%20%e9", b"url=rm%20\xe9", b"cmd='rm\tx'", b"cmd='rm\nx'"] {
+        assert_eq!(command(bad), None, "{bad:?}");
+    }
+    assert_eq!(command("cmd=rm\\ é".as_bytes()).as_deref(), Some("rm é"))
+}
+#[test]
+fn cuando_se_busca_la_rama() {
+    let mut t = term(40, 9, "\x1b]7;file://mac/a\x07<A>$ <B>");
+    let first = last(&t).id;
+    assert_eq!(t.take_lookups(), [(first, "/a".into())]);
+    marks(&mut t, "\r<A>$ <B>ls\r<A>$ <B>ls\r\n<C:ls>");
+    assert_eq!(t.take_lookups(), []); // ni al redibujar ni al ejecutar
+    assert!(t.set_branch(first, "/a", Some("main".into())) && !t.set_branch(first, "/a", Some("main".into())));
+    marks(&mut t, "<D:0><A>$ <B>");
+    let second = last(&t).id;
+    assert_eq!(t.take_lookups(), [(second, "/a".into())]);
+    // Escribiendo no hay cabecera que redibujar.
+    assert!(!t.set_branch(second, "/a", Some("main".into())) && last(&t).branch.as_deref() == Some("main"));
+    // La carpeta cambió con el prompt ya puesto: el resultado anterior no vale.
+    marks(&mut t, "\x1b]7;file://mac/b\x07ls\r\n<C:ls>");
+    assert_eq!((t.take_lookups(), &last(&t).branch), (vec![(second, "/b".into())], &None));
+    assert!(!t.set_branch(second, "/a", Some("main".into())) && last(&t).branch.is_none());
+    assert!(t.set_branch(second, "/b", Some("otra".into())) && !t.set_branch(99, "/b", None));
+    // Sin carpeta en A, se busca en C.
+    let mut t = term(40, 9, "<A>$ <B>");
+    assert_eq!(t.take_lookups(), []);
+    marks(&mut t, "\x1b]7;file://mac/c\x07ls\r\n<C:ls>");
+    assert_eq!(t.take_lookups(), [(last(&t).id, "/c".into())])
+}
+#[test]
+fn texto_para_lectores_de_pantalla() {
+    let dir = format!("{}/tienda", session::home());
+    let (mut t, _) = done(40, &dir, Some("main"), 1, 12.4);
+    assert_eq!(t.accessible_text().trim_end(), "~/tienda · main · Error 1 · 12,4 s\nnpm test\nmal\n$");
+    t.set_cards_visible(false);
+    assert_eq!(t.accessible_text(), t.screen_text())
 }

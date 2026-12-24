@@ -172,6 +172,8 @@ pub struct Terminal {
     pub(crate) intermediate: u8,
     pub(crate) string: Vec<u8>,
     pub(crate) string_overflow: bool,
+    /// Se descartó algún control dentro de la cadena.
+    pub(crate) string_dropped: bool,
     pub(crate) utf8_need: u8,
     pub(crate) utf8_acc: u32,
     pub(crate) utf8_low: u8,
@@ -206,7 +208,7 @@ impl Terminal {
             kitty_stack: vec![0], other_kitty_stack: vec![0], links: vec![String::new()], link_index: HashMap::new(),
             title_stack: Vec::new(), view_offset: 0, selection: None, sync_started: None, events: Vec::new(), responses: Vec::new(),
             cell_pixels: (8, 16), state: ParserState::Ground, params: [0; 32], param_count: 0, param_is_sub: 0, prefix: 0,
-            intermediate: 0, string: Vec::new(), string_overflow: false, utf8_need: 0, utf8_acc: 0, utf8_low: 0x80, utf8_high: 0xBF,
+            intermediate: 0, string: Vec::new(), string_overflow: false, string_dropped: false, utf8_need: 0, utf8_acc: 0, utf8_low: 0x80, utf8_high: 0xBF,
             widths: widths(),
         }
     }

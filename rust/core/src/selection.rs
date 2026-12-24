@@ -109,16 +109,29 @@ impl Terminal {
 
     pub fn text_in(&self, sel: &Selection) -> String {
         let mut out = String::new();
-        let last = sel.end().line;
-        for y in sel.start().line.max(self.first_abs())..=last {
-            let (Some(l), Some((a, b))) = (self.line(y), sel.columns(y, self.cols)) else { continue };
+        let (first, mut last) = (sel.start().line.max(self.first_abs()), sel.end().line);
+        let cards = self.cards_active();
+        while cards && last > first && self.visible_columns(last).is_none() {
+            last -= 1
+        }
+        for y in first..=last {
+            let (Some(l), Some((mut a, mut b))) = (self.line(y), sel.columns(y, self.cols)) else { continue };
+            let mut wrapped = l.wrapped;
+            if cards {
+                let Some((from, to)) = self.visible_columns(y) else { continue };
+                (a, b) = (a.max(from), (b + 1).min(to));
+                // Si lo que sigue está oculto, la línea acaba aquí.
+                wrapped &= self.visible_columns(y + 1).is_some()
+            } else {
+                b += 1
+            }
             let from = out.len();
-            for c in l.cells.iter().take(b + 1).skip(a) {
+            for c in l.cells.iter().take(b).skip(a) {
                 if !c.has(SPACER | SPACER_HEAD) {
                     c.push_text(&mut out)
                 }
             }
-            if !l.wrapped || sel.rectangular {
+            if !wrapped || sel.rectangular {
                 out.truncate(from + out[from..].trim_end_matches(' ').len());
                 if y < last {
                     out.push('\n')
@@ -175,7 +188,16 @@ impl Terminal {
         let mut n = self.first_abs();
         let end = n + self.total_lines();
         while n < end {
-            let Some((chars, _, last)) = self.logical_line(n) else { break };
+            let Some((mut chars, _, last)) = self.logical_line(n) else { break };
+            if self.cards_active() {
+                let mut row = (usize::MAX, None);
+                chars.retain(|(_, p)| {
+                    if row.0 != p.line {
+                        row = (p.line, self.visible_columns(p.line))
+                    }
+                    row.1.is_some_and(|(a, b)| (a..b).contains(&p.col))
+                })
+            }
             let hay: Vec<char> = chars.iter().map(|c| lower(c.0)).collect();
             let mut i = 0;
             while i + q.len() <= hay.len() {

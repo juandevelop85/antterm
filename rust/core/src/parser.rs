@@ -92,7 +92,7 @@ impl Terminal {
     fn begin_string(&mut self, s: ParserState) {
         self.state = s;
         self.string.clear();
-        self.string_overflow = false
+        (self.string_overflow, self.string_dropped) = (false, false)
     }
 
     fn step(&mut self, b: u8) {
@@ -199,6 +199,8 @@ impl Terminal {
                     self.dispatch_osc("\x07")
                 } else if b >= 0x20 {
                     self.collect(b)
+                } else {
+                    self.string_dropped = true
                 }
             }
             Dcs => self.collect(b),
@@ -718,7 +720,7 @@ impl Terminal {
                 }
                 self.emit(Event::ColorsChanged)
             }
-            133 => self.shell_mark(arg),
+            133 => self.shell_mark(arg, self.string_dropped),
             _ => {}
         }
     }

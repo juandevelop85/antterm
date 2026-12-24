@@ -1,10 +1,13 @@
 //! Un proceso en un PTY conectado a un `Terminal`. Lee y escribe en hilos propios.
+use crate::branches::Branches;
+use crate::git::head;
 use crate::input::KeyInput;
 use crate::terminal::{Event, Terminal};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -175,6 +178,12 @@ impl Session {
 
     /// Lanza los hilos de lectura, escritura y espera. Se llama una sola vez.
     pub fn run(self: &Arc<Self>, handler: impl SessionHandler) -> io::Result<()> {
+        self.run_with(handler, head::current)
+    }
+    /// `lookup` busca la rama de una carpeta; las pruebas ponen la suya.
+    pub(crate) fn run_with(
+        self: &Arc<Self>, handler: impl SessionHandler, lookup: impl Fn(&Path) -> Option<String> + Send + 'static,
+    ) -> io::Result<()> {
         let rx = self.queue.lock().unwrap().take().ok_or(io::ErrorKind::AlreadyExists)?;
         // En Linux un proceso en segundo plano puede retener el PTY tras salir el shell:
         // el lector termina cuando este hilo avisa, sin esperar a un EOF que quizá no llegue.
@@ -199,7 +208,7 @@ impl Session {
                 // Lo que se ve en pantalla depende de este hilo: misma prioridad que la interfaz.
                 libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
             }
-            me.read_loop(&handler, exit_r.as_raw_fd());
+            me.read_loop(&handler, exit_r.as_raw_fd(), lookup);
             let code = exit_rx.recv().unwrap_or(-1);
             me.closed.store(true, Ordering::SeqCst);
             me.writer.lock().unwrap().take();
@@ -222,18 +231,27 @@ impl Session {
         body(&mut self.lock())
     }
 
-    fn read_loop(&self, h: &impl SessionHandler, exited: RawFd) {
+    fn read_loop(&self, h: &impl SessionHandler, exited: RawFd, lookup: impl Fn(&Path) -> Option<String> + Send + 'static) {
+        let mut branches = Branches::new(lookup);
         let mut buf = vec![0u8; 1 << 16];
         let mut deadline: Option<Instant> = None;
         loop {
             // Tras la salida: se vacía lo pendiente, como mucho un segundo.
-            let [data, exit] = match deadline {
-                None => poll([(self.fd.as_raw_fd(), libc::POLLIN), (exited, libc::POLLIN)], -1),
+            let [data, exit, found] = match deadline {
+                None => poll([(self.fd.as_raw_fd(), libc::POLLIN), (exited, libc::POLLIN), (branches.fd(), libc::POLLIN)], -1),
                 Some(d) if Instant::now() > d => return,
-                Some(_) => poll([(self.fd.as_raw_fd(), libc::POLLIN), (-1, 0)], 30),
+                Some(_) => poll([(self.fd.as_raw_fd(), libc::POLLIN), (-1, 0), (-1, 0)], 30),
             };
             if exit != 0 {
                 deadline = Some(Instant::now() + Duration::from_secs(1))
+            }
+            if found != 0 {
+                let v = branches.found();
+                // Sin `any`: hay que guardarlas todas.
+                let changed = self.with(|t| v.into_iter().fold(false, |any, ((id, dir), b)| t.set_branch(id, &dir, b) || any));
+                if changed {
+                    h.output()
+                }
             }
             if data == 0 {
                 if deadline.is_some() && exit == 0 {
@@ -255,12 +273,13 @@ impl Session {
             while self.waiting.load(Ordering::SeqCst) > 0 {
                 std::thread::yield_now()
             }
-            let (events, responses) = {
+            let (events, responses, lookups) = {
                 let mut t = self.terminal.lock().unwrap();
                 t.feed(&buf[..n as usize]);
-                (t.take_events(), t.take_responses())
+                (t.take_events(), t.take_responses(), t.take_lookups())
             };
             self.write(responses);
+            branches.request(lookups);
             for e in events {
                 h.event(e)
             }
