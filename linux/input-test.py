@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Prueba con teclado y ratón reales en el escritorio virtual: linux/desktop.sh linux/input-test.py BINARIO CARPETA"""
-import os, socket, struct, subprocess as sp, sys, time
+import os, re, socket, struct, subprocess as sp, sys, threading, time
 binary, out = sys.argv[1:3]
 os.makedirs(out, exist_ok=True)
 os.chdir(os.environ["HOME"])
@@ -23,9 +23,9 @@ def combo(mods, k):
     a += ["-k", k] if len(k) > 1 else [k]
     for m in mods.split("+"): a += ["-m", m]
     key(*a); time.sleep(0.25)
-class Pointer:
-    """Cliente Wayland mínimo que crea un ratón virtual (zwlr_virtual_pointer_v1)."""
-    def __init__(self):
+class Client:
+    """Cliente Wayland mínimo. Los objetos globales que pide quedan con los números 4, 5…"""
+    def __init__(self, *wanted):
         self.s = socket.socket(socket.AF_UNIX); self.s.connect(os.path.join(os.environ["XDG_RUNTIME_DIR"], os.environ["WAYLAND_DISPLAY"]))
         self.send(1, 1, struct.pack("=I", 2)); self.send(1, 0, struct.pack("=I", 3))  # registro y sincronización
         data, names = b"", {}
@@ -37,10 +37,12 @@ class Pointer:
                     name, size = struct.unpack("=II", data[8:16]); names[data[16:15 + size].decode()] = name
                 done |= obj == 3; data = data[n:]
             if done: break
-        iface = b"zwlr_virtual_pointer_manager_v1\0"
-        self.send(2, 0, struct.pack("=II", names[iface[:-1].decode()], len(iface)) + iface + struct.pack("=II", 1, 4))
-        self.send(4, 0, struct.pack("=II", 0, 5)); self.at = (0, 0)
+        for i, name in enumerate(wanted): self.send(2, 0, struct.pack("=I", names[name]) + self.string(name) + struct.pack("=II", 1, 4 + i))
     def send(self, obj, op, body): self.s.sendall(struct.pack("=II", obj, (len(body) + 8) << 16 | op) + body)
+    def string(self, t): b = t.encode() + b"\0"; return struct.pack("=I", len(b)) + b.ljust(-(-len(b) // 4) * 4, b"\0")
+class Pointer(Client):
+    """Un ratón virtual."""
+    def __init__(self): super().__init__("zwlr_virtual_pointer_manager_v1"); self.send(4, 0, struct.pack("=II", 0, 5)); self.at = (0, 0)
     def now(self): return int(time.time() * 1000) & 0xFFFFFFFF
     def frame(self, gap=0.04): self.send(5, 4, b""); time.sleep(gap)
     def set(self, x, y, gap=0.04): self.at = (x, y); self.send(5, 1, struct.pack("=IIIII", self.now(), x, y, 1280, 800)); self.frame(gap)
@@ -58,6 +60,32 @@ class Pointer:
         self.rest(*steps); self.lift()
     def rest(self, *steps): self.touch(*steps, end=False); time.sleep(0.3)
     def lift(self, gap=0.04): self.send(5, 5, struct.pack("=I", 1)); self.send(5, 6, struct.pack("=II", self.now(), 0)); self.frame(gap)
+class InputMethod(Client):
+    """Un método de entrada como los de verdad (zwp_input_method_v2): se queda con las teclas y escribe «á» con ´ y a."""
+    def __init__(self):
+        super().__init__("wl_seat", "zwp_input_method_manager_v2"); self.seen, self.serial = [], 0
+        self.send(5, 0, struct.pack("=II", 4, 6)); threading.Thread(target=self.run, daemon=True).start(); time.sleep(0.3)
+    def grab(self): self.send(6, 5, struct.pack("=I", 7)); time.sleep(0.3)
+    def run(self):
+        data, fds, names = b"", [], {}
+        while True:
+            try: more, new, _, _ = socket.recv_fds(self.s, 65536, 8)
+            except OSError: return
+            if not more: return
+            data += more; fds += new
+            while len(data) >= 8 and len(data) >= (n := struct.unpack("=I", data[4:8])[0] >> 16):
+                obj, op, body, data = struct.unpack("=I", data[:4])[0], struct.unpack("=I", data[4:8])[0] & 0xFFFF, data[8:n], data[n:]
+                if obj == 6 and op == 5: self.serial += 1
+                elif obj == 7 and op == 0:
+                    fd = fds.pop(0); keymap = os.pread(fd, struct.unpack("=II", body)[1], 0).decode(); os.close(fd)
+                    codes = dict(re.findall(r"<(\w+)>\s*=\s*(\d+)", keymap))
+                    names = {int(codes[k]): {"0xfe51": "dead_acute", "0x61": "a"}.get(v, v) for k, v in re.findall(r"key\s*<(\w+)>\s*{\s*\[\s*(\w+)", keymap) if k in codes}
+                elif obj == 7 and op == 1 and struct.unpack("=IIII", body)[3]:
+                    self.seen.append(names.get(struct.unpack("=IIII", body)[2] + 8)); last = self.seen[-2:]
+                    if last[-1] == "dead_acute": self.send(6, 1, self.string("´") + struct.pack("=ii", 2, 2))
+                    elif last == ["dead_acute", "a"]: self.send(6, 0, self.string("á"))
+                    self.send(6, 3, struct.pack("=I", self.serial))
+    def stop(self): self.s.shutdown(socket.SHUT_RDWR); self.s.close(); time.sleep(0.3)
 def cursor(what, *a): getattr(pointer, what)(*a)
 def click(x, y, n=1, b="button1"):
     cursor("set", x, y)
@@ -214,6 +242,7 @@ click(100, 85, 1, "button3"); time.sleep(0.3); cursor("set", 160, 205); cursor("
 click(170, 208); key("-k", "Escape"); time.sleep(0.3); paste_to("nada"); check("sin la salida entera, el menú no la copia", lambda: read("nada") == "echo menu")
 enter("vim -u NONE -i NONE -n otra"); time.sleep(0.5); say("iHola"); key("-k", "Escape"); enter(":wq"); check("vim también con tarjetas", lambda: read("otra") == "Hola")
 enter("clear; seq 1000 1299"); time.sleep(0.6); cursor("set", 600, 700); pointer.touch(*[-20] * 12); time.sleep(1.5); check("el trackpad desplaza las tarjetas", lambda: not at_end()); shot("n-lejos")
+key("-k", "dead_acute"); check("empezar a componer vuelve al final, con tarjetas", at_end); key("-k", "Escape"); pointer.touch(*[-20] * 12); time.sleep(1.5)
 pointer.touch(*[40] * 16); time.sleep(0.3); check("y vuelve al final", at_end)
 # Lo de siempre, dentro de una tarjeta.
 pointer.wheel(-2); time.sleep(0.4); a = text(); pointer.wheel(-1); time.sleep(0.4); check("un paso de la rueda sube tres filas", lambda: moved(a, text(), 51))
@@ -221,6 +250,26 @@ pointer.wheel(9); check("y la rueda vuelve al final", at_end)
 enter("clear"); time.sleep(0.3); enter("echo palabra-suelta otra"); time.sleep(0.4)
 click(40, 101, 2); time.sleep(0.4); say("echo "); click(500, 500, 1, "button2"); enter(" > medio2"); check("el botón central pega lo seleccionado en una tarjeta", lambda: read("medio2") == "palabra-suelta")
 say("echo "); key("-k", "dead_acute"); say("a"); enter(" > muerta"); check("tecla muerta", lambda: read("muerta") == "á")
+def composed(name, want, *steps):
+    """Lo que recibe un programa: cada paso es una tecla con nombre, un texto o algo que hacer."""
+    f = f"compuesto{composed.n}"; composed.n += 1; enter(f"cat > {f}"); time.sleep(0.3)
+    for s in steps: s() if callable(s) else say(s) if len(s) == 1 else key("-k", s)
+    key("-k", "Return"); combo("ctrl", "d"); check(name, lambda: read(f) == want)
+composed.n = 0
+composed("tecla muerta y espacio", "'", "dead_acute", " ")
+composed("dos teclas muertas iguales", "´", "dead_acute", "dead_acute")
+composed("dos teclas muertas distintas", "ǘ", "dead_acute", "dead_diaeresis", "u")
+composed("Compose", "©", "Multi_key", "o", "c")
+composed("Escape cancela la composición", "ea", "e", "dead_acute", "Escape", "a")
+composed("Retroceso también, sin borrar lo escrito", "ea", "e", "dead_acute", "BackSpace", "a")
+composed("lo que no combina no se pierde", "x\u0301", "dead_acute", "x")
+composed("al volver el foco se sigue componiendo", "á", "dead_acute", lambda: combo("ctrl+shift", "f"), "Escape", "a")
+composed("cerrar un panel a medio componer no afecta a otro", "a", lambda: combo("ctrl+shift", "o"), lambda: time.sleep(1), "dead_acute", lambda: combo("ctrl+shift", "w"), "a")
+composed("componer quita la selección de la tarjeta", "á\x1bb", lambda: combo("ctrl+shift", "Up"), "dead_acute", "a", "Escape", "b")
+# sway solo avisa a la app de que hay un método de entrada cuando su ventana recibe el foco: se lo quita y se lo devuelve otra.
+method = InputMethod(); combo("ctrl+shift", "n"); time.sleep(1.5); combo("ctrl", "d"); time.sleep(0.7); check("el método de entrada atiende a la terminal", lambda: method.serial > 0)
+composed("con un método de entrada que no toma las teclas, igual", "á", "dead_acute", "a")
+composed("con un método de entrada, cada tecla una sola vez", "á", method.grab, "dead_acute", "a", method.stop); check("y pasaron por él", lambda: method.seen == ["dead_acute", "a"])
 enter("clear"); time.sleep(0.3); enter("echo https://ejemplo.test/uno"); time.sleep(0.4)
 held = sp.Popen(["wtype", "-M", "ctrl", "-s", "900", "-m", "ctrl"]); time.sleep(0.4); click(60, 101); held.wait()
 check("Ctrl+clic abre un enlace de una tarjeta", lambda: read("abierto") == "https://ejemplo.test/uno")
@@ -229,6 +278,7 @@ click(26, 135); key("-k", "Return"); check("un programa recibe el ratón en la c
 enter("clear"); time.sleep(0.3); enter("echo botones"); time.sleep(0.4); cursor("set", 300, 101); time.sleep(0.3)
 def hidden(): return len({r[i:i + 3] for r in grab(900, 57, 360, 14) for i in range(0, len(r), 3)}) == 1
 check("los botones se ven bajo el ratón", lambda: not hidden()); say("x"); check("escribir los oculta", hidden)
+cursor("move", 5, 0); time.sleep(0.3); key("-k", "dead_acute"); check("componer también", hidden); key("-k", "Escape")
 cursor("move", 5, 0); check("mover el ratón los enseña otra vez", lambda: not hidden()); combo("ctrl", "u")
 combo("ctrl", "d"); check("salir del shell cierra la ventana", lambda: app.poll() == 0)
 if app.poll() is None: app.kill()

@@ -234,7 +234,7 @@ Necesita Podman. La primera vez crea una imagen a partir de `rust:slim` con paqu
 
 - **Motor:** las mismas 79 pruebas que en macOS. La de Neovim se omite si no está instalado, como en ese contenedor.
 - **App por dentro:** 361 comprobaciones, a escala 1 y 1,25, de terminal y desplazamiento (con y sin tarjetas), tarjetas de comandos, pestañas, divisiones y panel Git, con repositorios temporales y un `gh` simulado.
-- **Teclado y ratón:** 72 comprobaciones con un teclado, un ratón y un trackpad virtuales en un escritorio Wayland (sway) sin pantalla.
+- **Teclado y ratón:** 88 comprobaciones con un teclado, un ratón, un trackpad y un método de entrada virtuales en un escritorio Wayland (sway) sin pantalla.
 
 Para construir el paquete Nix en un contenedor y pasar los dos últimos grupos con el resultado (capturas en `build/pruebas-nix`):
 

@@ -3,20 +3,20 @@ import AntBridge
 public struct CellFlags: OptionSet {
     public let rawValue: UInt16
     @inlinable public init(rawValue: UInt16) { self.rawValue = rawValue }
-    public static let bold = CellFlags(rawValue: 1 << 0)
-    public static let faint = CellFlags(rawValue: 1 << 1)
-    public static let italic = CellFlags(rawValue: 1 << 2)
-    public static let blink = CellFlags(rawValue: 1 << 3)
-    public static let inverse = CellFlags(rawValue: 1 << 4)
-    public static let invisible = CellFlags(rawValue: 1 << 5)
-    public static let strike = CellFlags(rawValue: 1 << 6)
-    public static let overline = CellFlags(rawValue: 1 << 7)
+    @inlinable public static var bold: CellFlags { CellFlags(rawValue: 1 << 0) }
+    @inlinable public static var faint: CellFlags { CellFlags(rawValue: 1 << 1) }
+    @inlinable public static var italic: CellFlags { CellFlags(rawValue: 1 << 2) }
+    @inlinable public static var blink: CellFlags { CellFlags(rawValue: 1 << 3) }
+    @inlinable public static var inverse: CellFlags { CellFlags(rawValue: 1 << 4) }
+    @inlinable public static var invisible: CellFlags { CellFlags(rawValue: 1 << 5) }
+    @inlinable public static var strike: CellFlags { CellFlags(rawValue: 1 << 6) }
+    @inlinable public static var overline: CellFlags { CellFlags(rawValue: 1 << 7) }
     /// Primera mitad de un carácter ancho.
-    public static let wide = CellFlags(rawValue: 1 << 8)
+    @inlinable public static var wide: CellFlags { CellFlags(rawValue: 1 << 8) }
     /// Segunda mitad de un carácter ancho.
-    public static let spacer = CellFlags(rawValue: 1 << 9)
+    @inlinable public static var spacer: CellFlags { CellFlags(rawValue: 1 << 9) }
     /// Hueco al final de línea porque el carácter ancho no cabía.
-    public static let spacerHead = CellFlags(rawValue: 1 << 13)
+    @inlinable public static var spacerHead: CellFlags { CellFlags(rawValue: 1 << 13) }
 
     /// 0 nada, 1 simple, 2 doble, 3 ondulado, 4 punteado, 5 discontinuo.
     @inlinable public var underline: Int { Int((rawValue >> 10) & 7) }

@@ -112,6 +112,8 @@ pub struct ViewImp {
     last_bell: Cell<Option<Instant>>,
     // Entrada
     im: OnceCell<gtk::IMMulticontext>,
+    /// Compone lo que `im` deja pasar: el de Wayland de algunas versiones de GTK no resuelve las teclas muertas.
+    compose: OnceCell<gtk::IMContextSimple>,
     preedit: RefCell<String>,
     im_area: Cell<Option<(i32, i32)>>,
     in_key: Cell<bool>,
@@ -645,28 +647,32 @@ impl TerminalView {
 
     fn connect_input(&self) {
         let i = self.imp();
-        let im = gtk::IMMulticontext::new();
+        // `compose` va sin `set_client_widget`: no lo necesita.
+        let (im, compose) = (gtk::IMMulticontext::new(), gtk::IMContextSimple::new());
         im.set_client_widget(Some(self));
-        im.connect_commit(glib::clone!(#[weak(rename_to = v)] self, move |_, s| {
-            let i = v.imp();
-            i.preedit.borrow_mut().clear();
-            if i.in_key.get() { i.typed.borrow_mut().push_str(s) } else { v.send_text(s) }
-        }));
-        im.connect_preedit_changed(glib::clone!(#[weak(rename_to = v)] self, move |im| {
-            let text: String = im.preedit_string().0.into();
-            // Solo se ve al final, donde se escribe.
-            if !text.is_empty() {
-                v.deselect();
-                v.session().with(|t| t.scroll_to_bottom())
-            }
-            v.imp().preedit.replace(text);
-            v.queue_draw()
-        }));
-        im.connect_preedit_end(glib::clone!(#[weak(rename_to = v)] self, move |_| {
-            v.imp().preedit.borrow_mut().clear();
-            v.queue_draw()
-        }));
+        for im in [im.upcast_ref::<gtk::IMContext>(), compose.upcast_ref()] {
+            im.connect_commit(glib::clone!(#[weak(rename_to = v)] self, move |_, s| {
+                let i = v.imp();
+                i.preedit.borrow_mut().clear();
+                if i.in_key.get() { i.typed.borrow_mut().push_str(s) } else { v.send_text(s) }
+            }));
+            im.connect_preedit_changed(glib::clone!(#[weak(rename_to = v)] self, move |im| {
+                let text: String = im.preedit_string().0.into();
+                // Solo se ve al final, donde se escribe.
+                if !text.is_empty() {
+                    v.deselect();
+                    v.session().with(|t| t.scroll_to_bottom())
+                }
+                v.imp().preedit.replace(text);
+                v.queue_draw()
+            }));
+            im.connect_preedit_end(glib::clone!(#[weak(rename_to = v)] self, move |_| {
+                v.imp().preedit.borrow_mut().clear();
+                v.queue_draw()
+            }));
+        }
         let _ = i.im.set(im);
+        let _ = i.compose.set(compose);
 
         let k = gtk::EventControllerKey::new();
         k.connect_key_pressed(glib::clone!(#[weak(rename_to = v)] self, #[upgrade_or] glib::Propagation::Proceed, move |c, key, _, _| {
@@ -809,7 +815,10 @@ impl TerminalView {
         if had_preedit || m & (CTRL | ALT | CMD) == 0 {
             // El método de entrada resuelve teclas muertas y composición.
             i.in_key.set(true);
-            let handled = i.im.get().unwrap().filter_keypress(e);
+            let compose = i.compose.get().unwrap();
+            // Cada tecla la resuelve uno solo: `compose`, si ya está componiendo o si `im` no hizo nada con ella.
+            let handled = compose.preedit_string().0.is_empty() && (i.im.get().unwrap().filter_keypress(e) || !i.typed.borrow().is_empty())
+                || compose.filter_keypress(e);
             i.in_key.set(false);
             typed = i.typed.take();
             if !i.preedit.borrow().is_empty() || handled && typed.is_empty() {

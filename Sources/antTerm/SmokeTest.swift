@@ -692,13 +692,19 @@ final class SmokeTest {
         let framed = frameTime(cards, cards: true)
         check(String(format: "construir fotograma con tarjetas: %.3f ms (límite 0,05)", framed), framed < 0.05)
         print(String(format: "  lo mismo sin mostrarlas: %.3f ms", frameTime(cards)))
+        // Una pantalla grande con texto largo. Solo informa: queda demasiado cerca del límite para fallar por ello. Diez tarjetas con cuatro líneas de `ls -l`.
+        let long = (1...20).map { i in
+            let files = (1...4).map { "-rw-r--r--  1 usuario  staff  \(1000 + i * 37 + $0) Dec 24 15:0\($0) archivo-\(i)-\($0).txt\r\n" }.joined()
+            return mark("A;k=x") + "$ " + mark("B;k=x") + "ls -l\r\n" + mark("C;k=x;cmd=ls\\ -l") + files + mark("D;k=x;e=0")
+        }.joined() + mark("A;k=x") + "$ " + mark("B;k=x")
+        print(String(format: "  60 filas con texto largo y tarjetas: %.3f ms", frameTime(long, rows: 60, cards: true)))
         print(String(format: "  con todas las celdas llenas: %.3f ms", frameTime(String(repeating: "abcdefghij", count: 300))))
     }
-    /// Milisegundos de CPU de este hilo por fotograma de 100×30: el mejor de varios grupos, para que no cuenten otros procesos.
-    private func frameTime(_ text: String, cards: Bool = false) -> Double {
-        let t = Terminal(cols: 100, rows: 30), r = view.renderer!, frames = 50
+    /// Milisegundos de CPU de este hilo por fotograma de 100 columnas: el mejor de varios grupos, para que no cuenten otros procesos.
+    private func frameTime(_ text: String, rows: Int = 30, cards: Bool = false) -> Double {
+        let t = Terminal(cols: 100, rows: rows), r = view.renderer!, frames = 50
         t.setMetrics(cell: r.font.cellH, header: r.font.cellH + 12, gap: 16); t.enableCards(key: "x"); t.setCardsVisible(cards); t.feed(text)
-        if cards { check("las tarjetas de la medida se ven", t.layout().frames.count > 5) }
+        if cards { let n = t.layout().frames.count; check("las tarjetas de la medida se ven (\(n))", n > 5) }
         return (0..<20).map { _ in
             let start = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
             for _ in 0..<frames { r.build(t, FrameState()) }
