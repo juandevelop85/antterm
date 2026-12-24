@@ -141,6 +141,12 @@ pub(crate) struct Cards {
     asking: bool,
     /// Final de la salida, si no acabó en salto de línea: fish escribe detrás su marca `⏎`.
     tail: Option<GridPoint>,
+    /// fish avisó de que va a escribir un prompt y aún no ha ejecutado nada: valen las marcas `A` que envía él, sin clave.
+    prompting: bool,
+    /// Dónde llegó el aviso, si aún no se ha medido ese prompt y no habrá nada escrito cuando fish empiece a leer.
+    unmeasured: Option<GridPoint>,
+    /// Filas y columna de B respecto a A en el último prompt de fish que se midió.
+    offset: Option<(usize, usize)>,
     /// El shell usa el pegado entre corchetes en sus prompts.
     brackets: bool,
     /// Tarjeta que se cerró al ver el shell parado, por si después llega su código.
@@ -210,7 +216,7 @@ impl Terminal {
     /// Activa las marcas OSC 133 que lleven esta clave; sin llamarla se ignoran.
     pub fn enable_cards(&mut self, key: String) {
         self.cards.key = Some(key);
-        (self.cards.broken, self.cards.has_input) = (false, false);
+        (self.cards.broken, self.cards.has_input, self.cards.prompting) = (false, false, false);
         self.settle_view();
         if self.cards.list.is_empty() {
             let first = self.history.dropped;
@@ -310,9 +316,9 @@ impl Terminal {
             p = GridPoint::new(p.line + 1, 0)
         }
     }
-    /// Algunos temas acortan el prompt al ejecutar y lo redibujan sin marcas: busca dónde quedó el comando.
+    /// Algunos temas acortan el prompt al ejecutar y lo redibujan sin marcas, y en fish puede faltar B: busca dónde quedó el
+    /// comando.
     fn moved_input(&self, c: &Card, command: Option<&str>) -> Option<GridPoint> {
-        c.input?;
         let mut probe = Card { command: Some(command?.split('\n').next()?.into()), ..c.clone() };
         if probe.command.as_ref().is_some_and(|s| s.trim().is_empty()) || self.find_command_end(&probe).is_some() {
             return None;
@@ -437,13 +443,14 @@ impl Terminal {
 
     // --- Marcas
 
-    /// `A|B|C|D|N|L|R ; k=clave [; v=1] [; p=texto] [; cmd=texto] [; url=texto] [; e=código] [; l=1] [; m=texto]`.
+    /// `A|B|C|D|N|L|P|R ; k=clave [; v=1] [; p=texto] [; cmd=texto] [; url=texto] [; e=código] [; l=1] [; w=1] [; m=texto]`.
     /// `v=1`: el shell no sabe si ese es el comando ejecutado. `p`: prompt de continuación. `l=1`: PROMPT_COMMAND pudo
-    /// escribir algo justo antes, o el prompt ya está en una fila nueva. `R`: el comando va a leer como un prompt. `m`: lo que zsh escribe tras una salida sin salto final. `dropped`: a la marca le
-    /// faltan controles.
+    /// escribir algo justo antes, o el prompt ya está en una fila nueva. `m`: lo que zsh escribe tras una salida sin salto
+    /// final. `P`: fish va a escribir su prompt, con `w=1` si ya hay algo escrito. `R`: el comando va a leer como un
+    /// prompt. `dropped`: a la marca le faltan controles.
     pub(crate) fn shell_mark(&mut self, arg: &str, dropped: bool) {
         let (kind, mut rest) = arg.split_once(';').unwrap_or((arg, ""));
-        let (mut key, mut command, mut status, mut ps2, mut eol, mut verify, mut late) = (None, None, None, None, None, false, false);
+        let (mut key, mut command, mut status, mut ps2, mut eol, mut verify, mut late, mut written) = (None, None, None, None, None, false, false, false);
         while !rest.is_empty() {
             // El texto del comando va siempre al final y puede contener `;`.
             if let Some(v) = rest.strip_prefix("cmd=") {
@@ -460,20 +467,19 @@ impl Terminal {
                 Some(("e", v)) => status = v.parse().ok(),
                 Some(("v", v)) => verify = v == "1",
                 Some(("l", v)) => late = v == "1",
+                Some(("w", v)) => written = v == "1",
                 Some(("p", v)) => ps2 = Some(v),
                 Some(("m", v)) => eol = Some(v),
                 _ => {}
             }
             rest = next
         }
-        if self.is_alt || key.is_none() || key != self.cards.key.as_deref() {
+        let by_fish = kind == "A" && key.is_none() && self.cards.prompting;
+        if self.is_alt || !by_fish && (key.is_none() || key != self.cards.key.as_deref()) {
             return;
         }
         match kind {
             "A" => {
-                if let Some(p) = self.cards.tail.take() {
-                    self.hide_tail_mark(p)
-                }
                 let clean = self.cards.clean_row.take() == Some(self.screen_top() + self.cur.y);
                 if std::mem::take(&mut self.cards.fresh_line) && !clean && (self.cur.x > 0 || self.cur.pending_wrap) {
                     // La salida no acabó en salto de línea: su última fila no es del prompt.
@@ -486,7 +492,17 @@ impl Terminal {
                     self.cards.cut_output()
                 }
                 let seen = self.cards.seen;
+                // El mismo prompt redibujado, u otro igual más abajo.
+                let last = self.cards.list.back().filter(|c| c.state == Writing);
+                let offset = last.and_then(|c| c.input.map(|p| (p.line - c.prompt, p.col))).or(self.cards.offset);
                 self.prompt_mark();
+                if by_fish {
+                    self.cards.has_input = true;
+                    let y = self.screen_top() + self.cur.y;
+                    if let Some(c) = self.cards.list.back_mut().filter(|_| self.cards.unmeasured.is_none()) {
+                        c.input = offset.map(|(rows, col)| GridPoint::new(y + rows, col))
+                    }
+                }
                 self.cards.glued = glued;
                 if let Some(c) = self.cards.list.back_mut().filter(|_| glued) {
                     c.state = Loose;
@@ -514,11 +530,13 @@ impl Terminal {
                 }
             }
             // El prompt salió sin marcas: lo escrito en él no es de la tarjeta anterior.
-            "L" => match self.cards.list.back_mut() {
-                // En fish, el principio sí las llevaba.
-                Some(c) if c.state == Writing => (c.state, c.input) = (Loose, None),
-                _ => self.end_current(true),
-            },
+            "L" => self.end_current(true),
+            "P" => {
+                if self.cards.list.back().is_some_and(|c| c.state == Writing) {
+                    self.done_mark(None, true)
+                }
+                (self.cards.prompting, self.cards.unmeasured, self.cards.has_input) = (true, Some(self.cursor_point()).filter(|_| !written), false)
+            }
             "R" => self.cards.asking = true,
             _ => {}
         }
@@ -526,6 +544,9 @@ impl Terminal {
     }
     fn prompt_mark(&mut self) {
         self.cards.seen = true;
+        if let Some(p) = self.cards.tail.take() {
+            self.hide_tail_mark(p)
+        }
         let (y, cols) = (self.screen_top() + self.cur.y, self.cols);
         // Sin D, lo escrito llega como mucho hasta este prompt.
         let ended = self.cards.ended.take().unwrap_or(y);
@@ -599,6 +620,7 @@ impl Terminal {
     /// `command`: `None` si la marca no lo trae; `Some(None)` si lo trae pero no se puede reproducir.
     /// Con `verify` solo vale si coincide con lo que se ve.
     fn run_mark(&mut self, command: Option<Option<String>>, verify: bool, ps2: Option<&str>) {
+        let by_fish = std::mem::take(&mut self.cards.prompting);
         if !verify && self.is_running() && self.cards.reading.is_some() {
             // Hubo un prompt sin marcas en medio. bash, el de `verify`, avisa antes con D.
             self.end_current(true)
@@ -617,10 +639,10 @@ impl Terminal {
             return self.cards.put(c, self.cols);
         }
         c.state = Running;
-        self.cards.asking = false;
+        (self.cards.asking, self.cards.unmeasured) = (false, None);
         (self.cards.brackets, self.cards.reading, self.cards.reading_mid_row) = (self.cards.stopped.is_some(), None, false);
         let text = command.as_ref().and_then(|s| s.as_deref());
-        let found = if verify { text.and_then(|s| self.verified_input(&c, s, ps2)) } else { self.moved_input(&c, text) };
+        let found = if verify { text.and_then(|s| self.verified_input(&c, s, ps2)) } else if c.input.is_some() || by_fish { self.moved_input(&c, text) } else { None };
         c.input = found.or(c.input).filter(|p| input_row(*p, cols) < y);
         c.output = Some(y.max(c.first_shown(cols)));
         c.command = match command {
@@ -651,6 +673,18 @@ impl Terminal {
     }
     /// Lo contrario: empieza a leer el shell, o un programa.
     pub(crate) fn input_started(&mut self) {
+        // Con un prompt vacío, fish no envía ni A.
+        let empty = !self.cards.has_input && self.cards.unmeasured == Some(self.cursor_point());
+        if !self.is_alt && self.cards.unmeasured.is_some() && (self.cards.has_input || empty) {
+            // fish no marca B, pero empieza a leer justo ahí.
+            self.cards.unmeasured = None;
+            if empty {
+                self.prompt_mark()
+            }
+            self.input_mark();
+            self.cards.offset = self.cards.list.back().and_then(|c| c.input.map(|p| (p.line - c.prompt, p.col)));
+            self.cards.update_guard()
+        }
         if !self.is_alt && self.is_running() && !std::mem::take(&mut self.cards.asking) {
             self.cards.reading = Some(self.screen_top() + self.cur.y);
             self.cards.reading_mid_row = self.cur.x > 0 || self.cur.pending_wrap

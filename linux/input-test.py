@@ -120,9 +120,9 @@ def check(name, f):
 
 # Un teclado siempre conectado: al aparecer uno nuevo se perdería la primera tecla de cada orden.
 keyboard = sp.Popen(["wtype", "-s", "600000"]); pointer = Pointer(); pointer.set(600, 700); time.sleep(0.3)
-def launch():
+def launch(**env):
     for f in ("listo", "arranque"): open(f, "w").close()
-    app = sp.Popen([binary, "-d", W], stderr=open(W + "/app.log", "a"))
+    app = sp.Popen([binary, "-d", W], stderr=open(W + "/app.log", "a"), env={**os.environ, **env})
     end = time.time() + 20  # el shell avisa cuando arranca; antes se perderían las teclas
     while read("listo") != "si" and time.time() < end: time.sleep(0.05)
     time.sleep(1)
@@ -301,5 +301,35 @@ cursor("move", 5, 0); time.sleep(0.3); key("-k", "dead_acute"); check("componer 
 cursor("move", 5, 0); check("mover el ratón los enseña otra vez", lambda: not hidden()); combo("ctrl", "u")
 combo("ctrl", "d"); check("salir del shell cierra la ventana", lambda: app.poll() == 0)
 if app.poll() is None: app.kill()
+
+# Los campos del panel, con un `gh` de mentira que no encuentra ninguna PR: nada sale a la red.
+os.makedirs("bin"); open("bin/gh", "w").write("#!/bin/sh\necho no pull requests found >&2; exit 1\n"); os.chmod("bin/gh", 0o755)
+sp.run("""git init -q -b main pr; cd pr; git config user.name Ana; git config user.email a@b.c; git remote add origin https://github.com/ana/pr.git
+git commit -q --allow-empty -m uno; git switch -qc rama; git commit -q --allow-empty -m dos""", shell=True, check=True)
+TITLE, BODY, MESSAGE = (1100, 378), (1100, 470), (1050, 720)
+def written(name, at, want, *steps):
+    """Lo que queda en un campo del panel que antes estaba vacío."""
+    f = f"panel{written.n}"; written.n += 1; click(*at); combo("ctrl", "a"); key("-k", "BackSpace")
+    for s in steps: s() if callable(s) else say(s) if len(s) == 1 else key("-k", s)
+    combo("ctrl", "a"); combo("ctrl", "c"); key("-k", "BackSpace"); click(400, 500); paste_to(f"~/{f}"); check(name, lambda: read(f) == want)
+written.n = 0
+def panel(tab, **env):
+    app = launch(PATH=f"{W}/bin:" + os.environ["PATH"], **env); enter("cd pr; clear"); time.sleep(2.5); click(tab, 294); time.sleep(0.8); return app
+app = panel(1211); shot("o-pr")
+written("título de la PR: tecla muerta", TITLE, "múa", "m", "dead_acute", "u", "a")
+written("descripción de la PR: tecla muerta", BODY, "múa", "m", "dead_acute", "u", "a")
+written("descripción de la PR: lo compuesto sustituye a lo seleccionado", BODY, "ú", "a", "b", lambda: combo("ctrl", "a"), "dead_acute", "u")
+method = InputMethod(); combo("ctrl+shift", "n"); time.sleep(1.5); combo("ctrl", "d"); time.sleep(0.7)
+written("descripción de la PR: con un método de entrada, cada tecla una sola vez", BODY, "á", method.grab, "dead_acute", "a", method.release)
+check("y pasaron por él, también ahí", lambda: method.seen == ["dead_acute", "a"]); method.stop(); app.kill(); app.wait()
+# Un método de entrada que compone dentro de GTK recibe la tecla antes que nosotros: enseña el acento a medias.
+app = panel(1098, GTK_IM_MODULE="gtk-im-context-simple")
+def reach():
+    """Columna más a la derecha con algo escrito en el mensaje del commit; varias veces, por el parpadeo del cursor."""
+    rows = [r for _ in range(8) if not time.sleep(0.1) for r in grab(934, 684, 200, 16)]
+    return max(i for r in rows for i in range(0, len(r), 3) if r[i:i + 3] != r[-3:]) // 3
+click(*MESSAGE); say("mm"); before = reach(); key("-k", "dead_acute"); after = reach(); shot("p-a-medias")
+check("mensaje del commit: el método de entrada del sistema va primero", lambda: after > before + 2)
+written("y se compone una sola vez", MESSAGE, "á", "dead_acute", "a"); app.kill(); app.wait()
 keyboard.kill()
 print(open(W + "/app.log").read()[-1500:]); print("fallos:", bad); sys.exit(bad > 0)

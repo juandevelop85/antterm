@@ -185,7 +185,8 @@ pub fn ask(at: &impl IsA<gtk::Widget>, title: &str, text: &str, button: &str, go
     w.present()
 }
 /// Teclas muertas y Compose en un campo de texto. Con GTK 4.24, el método de entrada de Wayland no hace nada con ellas:
-/// las que nadie quiso las compone otro contexto, como en `TerminalView::key_down`. Lo escrito a medias no se ve.
+/// las que nadie quiso las compone otro contexto, como en `TerminalView::key_down`, y mientras tanto el acento no se ve.
+/// El campo ya debe estar dentro de otro widget.
 pub fn compose(field: &impl IsA<gtk::Widget>) {
     // `Entry` y `SearchEntry` llevan dentro el campo que recibe las teclas.
     let field = field.dynamic_cast_ref::<gtk::Editable>().and_then(|e| e.delegate()).map_or(field.clone().upcast(), |d| d.upcast::<gtk::Widget>());
@@ -208,19 +209,21 @@ pub fn compose(field: &impl IsA<gtk::Widget>) {
         im.reset()
     }));
     field.add_controller(f);
-    // Antes que el campo, solo si ya está componiendo; después, solo para empezar con lo que él no quiso.
-    for phase in [gtk::PropagationPhase::Capture, gtk::PropagationPhase::Bubble] {
+    // Antes que el campo, solo si ya está componiendo. Para empezar, desde el widget que lo contiene: allí solo llega lo que
+    // no quisieron el campo ni su método de entrada. En el propio campo iríamos delante de un `TextView`.
+    let Some(parent) = field.parent() else { return };
+    for (at, phase) in [(&field, gtk::PropagationPhase::Capture), (&parent, gtk::PropagationPhase::Bubble)] {
         let k = gtk::EventControllerKey::new();
         k.set_propagation_phase(phase);
-        k.connect_key_pressed(glib::clone!(#[strong] im, #[strong] writes, move |c, _, _, _| {
+        k.connect_key_pressed(glib::clone!(#[weak] field, #[strong] im, #[strong] writes, #[upgrade_or] glib::Propagation::Proceed, move |c, _, _, _| {
             let composing = || !im.preedit_string().0.is_empty();
-            let e = c.current_event().and_then(|e| e.downcast::<gdk::KeyEvent>().ok()).filter(|e| !e.is_modifier());
+            let e = c.current_event().and_then(|e| e.downcast::<gdk::KeyEvent>().ok()).filter(|e| !e.is_modifier() && field.is_focus());
             let Some(e) = e.filter(|_| composing() == (phase == gtk::PropagationPhase::Capture)) else { return glib::Propagation::Proceed };
             writes.set(composing());
             let handled = im.filter_keypress(&e);
             (if writes.get() { handled } else { composing() }).into()
         }));
-        field.add_controller(k)
+        at.add_controller(k)
     }
 }
 /// Texto con colores de diff en una ventana sobre la actual.

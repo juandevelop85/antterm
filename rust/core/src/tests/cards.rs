@@ -13,7 +13,7 @@ pub(super) fn marks(t: &mut Terminal, s: &str) {
         let field = match kind {
             "C" if !arg.is_empty() => format!(";cmd={}", arg.replace(' ', "\\ ")),
             "D" => format!(";e={arg}"),
-            "A" if !arg.is_empty() => format!(";{arg}"),
+            "A" | "P" if !arg.is_empty() => format!(";{arg}"),
             _ => String::new(),
         };
         out.push_str(&format!("\x1b]133;{kind};k=clave{field}\x1b\\"));
@@ -472,7 +472,7 @@ fn entrada_aleatoria() {
         (x >> 8) as usize % n
     };
     let pieces = [
-        "<A>", "<B>", "<C:ls>", "<C:abc abc>", "\r\n<C>", "<D:0>", "<D:1>", "<L>", "<R>", "sin<D:0>⏎            ", "<A>$ <B>", "<A>$ <B>abc abc      hora\r\n<C:abc abc>", "<A>$ <B>ls\x1b[9Ghora y mas\r\n<C:ls>1\r\n2", "\r\n<C:ls>", "\r\n<D:0><A>dir\r\n$ <B>", "ls", "abc abc", "日",
+        "<A>", "<B>", "<C:ls>", "<C:abc abc>", "\r\n<C>", "<D:0>", "<D:1>", "<L>", "<R>", "<P>", "<P:w=1>", FISH_A, "\x1b[?2004h", "\x1b[?2004l", "\r\n<P>\x1b]133;A\x07dir\r\n$ \x1b[?2004h", "sin<D:0>⏎            ", "<A>$ <B>", "<A>$ <B>abc abc      hora\r\n<C:abc abc>", "<A>$ <B>ls\x1b[9Ghora y mas\r\n<C:ls>1\r\n2", "\r\n<C:ls>", "\r\n<D:0><A>dir\r\n$ <B>", "ls", "abc abc", "日",
         "\u{301}", "\r\n", "\n", "\r", "0123456789", "\x1b[H", "\x1b[2J", "\x1b[3J", "\x1b[J", "\x1b[1J", "\x1b[K", "\x1b[A", "\x1b[3B", "\x1b[2L",
         "\x1b[2M", "\x1b[2S", "\x1b[T", "\x1bM", "\x1b[1;2r", "\x1b[2;4r", "\x1b[r", "\x1b7", "\x1b8", "\x1b[?1049h", "\x1b[?1049l", "\x1b[?1049l",
         "\x1b[?69h\x1b[2;4s", "\x1b[?69l", "\x1b[2;2H", "\x1b[4;1H", "\x1b[P", "\x1b[@", "\x1b#8", "\x1bc", "\x1b[41m", "\x1b[m",
@@ -558,18 +558,76 @@ fn comando_que_lee_como_un_prompt() {
     marks(&mut t, "si\r\n\x1b[?2004l> \x1b[?2004h");
     assert!(t.shell_idle())
 }
-/// `L` en un prompt que empezó con marcas: se queda entero y sin tarjeta.
+/// Lo que envía fish al abrir un prompt: nuestro aviso, su marca sin clave y, ya con todo dibujado, el pegado entre corchetes.
+fn fish(prompt: &str) -> String {
+    format!("<P>\r{FISH_A}{prompt}\x1b[K\x1b[?2004h")
+}
+const FISH_A: &str = "\x1b]133;A;special_key=1\x07";
 #[test]
-fn prompt_que_pierde_las_marcas() {
-    for start in ["<A>otro> ", "<A>otro> <B>"] {
-        let mut t = term(20, 8, &format!("<A>$ <B>x\r\n<C:x>1\r\n<D:0>{start}"));
-        marks(&mut t, "y\r\n<L>2\r\n");
-        check(&t);
-        assert_eq!(states(&t), [Done, Loose]);
-        assert!(visible(&t).iter().any(|l| l.starts_with("otro> y")));
-        marks(&mut t, "<A>$ <B>z\r\n<C:z>");
-        assert_eq!(states(&t), [Done, Loose, Running])
+fn prompt_de_fish() {
+    // Sin nuestro aviso, sus marcas no valen.
+    let mut t = term(20, 10, &format!("{FISH_A}$ \x1b[?2004hx"));
+    assert!(states(&t) == [Loose] && !t.cards_active());
+    marks(&mut t, &format!("\r\n{}", fish("dir\r\n$ ")));
+    let first = last(&t).clone();
+    assert_eq!((first.state, first.prompt, first.input, t.cards_active()), (Writing, 1, Some(GridPoint::new(2, 2)), true));
+    // Al redibujar es el mismo, aunque ya haya algo escrito y vuelva a leer.
+    marks(&mut t, &format!("ls\r\x1b[A{FISH_A}dir\r\n$ ls\x1b[K\x1b[?2004l\x1b[?2004h"));
+    assert_eq!((last(&t).id, last(&t).input), (first.id, first.input));
+    marks(&mut t, &format!("\r\n<C:ls>a\r\n{FISH_A}b\x1b[?2004hc\r\n"));
+    // En marcha, lo que escriba un programa no cuenta.
+    assert_eq!((last(&t).state, last(&t).command.as_deref()), (Running, Some("ls")));
+    marks(&mut t, &format!("<D:0>{}", fish("dir\r\n$ ")));
+    assert_eq!(states(&t), [Loose, Done, Writing]);
+    assert_eq!(visible(&t), ["$ x", "ls", "a", "bc", "dir", "$"]);
+    assert!(t.can_repeat(first.id));
+    marks(&mut t, "l");
+    assert!(!t.can_repeat(first.id));
+    check(&t)
+}
+/// Sin otro aviso, fish puede empezar otro prompt más abajo, con lo escrito: tras un error de sintaxis, por ejemplo.
+#[test]
+fn prompt_de_fish_mas_abajo() {
+    let mut t = term(20, 12, &format!("{}ls\r\n<C:ls>a\r\n<D:0>{}echo )\r\nmal\r\n{FISH_A}$ echo )\x1b[?2004l\x1b[?2004h", fish("$ "), fish("$ ")));
+    let id = t.cards().find(|c| c.state == Done).unwrap().id;
+    assert!(!t.can_repeat(id));
+    marks(&mut t, "\x08b\r\n<C:echo b>b\r\n<D:0>");
+    assert_eq!(visible(&t), ["ls", "a", "echo )", "mal", "echo b", "b"]);
+    // Cancelado: el nuevo está vacío y el anterior se oculta.
+    marks(&mut t, &format!("{}no^C\r\n{FISH_A}$ ", fish("$ ")));
+    assert!(t.can_repeat(id) && !visible(&t).iter().any(|l| l.contains("no^C")), "{:?}", visible(&t));
+    check(&t)
+}
+/// El prompt cambia al redibujarlo, o empieza con algo escrito: se busca el comando al ejecutarlo.
+#[test]
+fn prompt_de_fish_que_cambia() {
+    let ls = format!("{}ls\r\n<C:ls>a\r\n<D:0>", fish("$ "));
+    for next in [
+        format!("{}\r{FISH_A}(main) $ ", fish("$ ")),
+        format!("<P:w=1>\r{FISH_A}$ hola\x1b[?2004h\x08\x08\x08\x08\x1b[K"),
+        format!("<P:w=1>\r{FISH_A}(main) $ hola\x1b[?2004h\x08\x08\x08\x08\x1b[K"),
+    ] {
+        let mut t = term(30, 10, &format!("{ls}{next}"));
+        let id = t.cards().next().unwrap().id;
+        marks(&mut t, "pwd");
+        assert!(!t.can_repeat(id), "{next:?}");
+        marks(&mut t, "\r\n<C:pwd>/\r\n");
+        assert_eq!((visible(&t).join("|").as_str(), last(&t).command.as_deref()), ("ls|a|pwd|/", Some("pwd")), "{next:?}");
+        check(&t)
     }
+    // El primero de todos ya tenía algo escrito.
+    let t = term(30, 10, &format!("<P:w=1>\r{FISH_A}$ ls\x1b[?2004h\r\n<C:ls>a\r\n"));
+    assert_eq!(visible(&t), ["ls", "a"]);
+    // Con un prompt vacío no envía la suya.
+    let mut t = term(30, 10, "<P>\r\x1b[?2004hls\r\n<C:ls>a<D:0>⏎                             \r⏎ \r\x1b[K<P>\x1b[?2004h\r\n<P>\x1b[?2004hpwd\r\n<C:pwd>");
+    let id = t.cards().next().unwrap().id;
+    assert_eq!((visible(&t).join("|").as_str(), t.card_text(id, CardAction::CopyOutput).as_deref(), t.cards_active()), ("ls|a⏎|pwd", Some("a"), true));
+    check(&t);
+    marks(&mut t, "<D:0><P>\r\x1b[?2004h");
+    assert!(t.can_repeat(id));
+    // Una versión de fish sin marcas propias: vista clásica.
+    let t = term(30, 10, "<P>\r$ \x1b[?2004hls\r\n<C:ls>a\r\n");
+    assert!(!t.cards_active())
 }
 
 // --- Cabecera, textos y acciones

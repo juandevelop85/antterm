@@ -58,7 +58,7 @@ Para volver a la vista clásica, `command-cards = false`. Los paneles abiertos c
 |---|---|---|
 | zsh | Sí | 5.9 en macOS, con oh-my-zsh (agnoster y robbyrussell), y 5.9 de Debian |
 | bash 4.4 o posterior | Sí | 5.2 en Linux |
-| fish 4 | Sí | 4.0.2 en Linux |
+| fish 4 | Sí | 4.0.2 en Linux; sin probar en macOS ni con la 4.1 o posteriores |
 | `/bin/bash` de macOS (3.2), fish anterior a la 4 y los demás | No: vista clásica | |
 
 antTerm no modifica tus archivos. Guarda un script propio en su carpeta de caché y arranca con él el shell, que carga tu configuración como siempre: zsh con `ZDOTDIR`, bash con `--posix` y `ENV`, y fish con `--init-command`. Los programas que ejecutes no ven esos ajustes. También hay vista clásica si pones `command` en la configuración o abres un programa concreto.
@@ -81,7 +81,12 @@ En bash, además:
 - `read -e` cierra su tarjeta antes de tiempo, y en zsh lo hace `vared`. Con `shopt -u promptvars` se ve texto de antTerm en el prompt.
 - Si desactivas el pegado delimitado (`enable-bracketed-paste off`) pueden fallar casos raros: una salida a la que le falta la última línea sin que se avise, o una tarjeta que sigue en marcha tras recargar la configuración.
 
-En fish, un comando suspendido con Ctrl+Z figura como terminado, porque fish no lo trata como un error.
+En fish, además:
+
+- Un comando suspendido con Ctrl+Z figura como terminado, porque fish no lo trata como un error.
+- Las tarjetas dependen de las marcas que fish 4 envía por su cuenta al dibujar el prompt. Si una versión no las envía, se usa la vista clásica.
+- «Repetir» puede quedar desactivado en un prompt que cambia de largo mientras se ve, como los que consultan Git aparte. Vuelve con el primero que no cambie.
+- Lo que escriban tus funciones de los eventos `fish_prompt` y `fish_postexec` cuenta como salida del comando anterior.
 
 ### Panel Git
 
@@ -160,7 +165,7 @@ El panel Git ejecuta el `git` instalado en una cola aparte, sin pasar por un she
 Tools/test.sh
 ```
 
-Primero pasa las 205 pruebas del motor en Rust que corresponden a macOS, tarjetas incluidas, y después 86 en Swift, que lo recorren entero a través de los envoltorios: secuencias VT, Unicode, historial, entrada, configuración, divisiones, entrada aleatoria y Git (repositorios temporales con remotos en disco). Catorce de las de Swift ejecutan procesos en PTY reales, entre ellos zsh, vim, Neovim, less, top y curses. La de Neovim se omite si no está en `/opt/homebrew/bin`; la de curses necesita `python3`.
+Primero pasa las 207 pruebas del motor en Rust que corresponden a macOS, tarjetas incluidas, y después 86 en Swift, que lo recorren entero a través de los envoltorios: secuencias VT, Unicode, historial, entrada, configuración, divisiones, entrada aleatoria y Git (repositorios temporales con remotos en disco). Catorce de las de Swift ejecutan procesos en PTY reales, entre ellos zsh, vim, Neovim, less, top y curses. La de Neovim se omite si no está en `/opt/homebrew/bin`; la de curses necesita `python3`.
 
 ```bash
 build/antTerm.app/Contents/MacOS/antTerm --smoke-test /tmp/ant-humo
@@ -274,9 +279,9 @@ Tools/test-linux.sh
 
 Necesita Podman. La primera vez crea una imagen a partir de `rust:slim` con paquetes de Debian ([linux/Containerfile](linux/Containerfile)). Ejecuta tres grupos y guarda capturas en `build/pruebas-linux`:
 
-- **Motor:** 216 pruebas con bash, y después las de integración con el shell otra vez con zsh (29) y con fish (30). La de Neovim se omite si no está instalado, como en ese contenedor.
+- **Motor:** 218 pruebas con bash, y después las de integración con el shell otra vez con zsh (29) y con fish (34). La de Neovim se omite si no está instalado, como en ese contenedor.
 - **App por dentro:** 363 comprobaciones, a escala 1 y 1,25, de terminal y desplazamiento (con y sin tarjetas), tarjetas de comandos, pestañas, divisiones y panel Git, con repositorios temporales y un `gh` simulado.
-- **Teclado y ratón:** 98 comprobaciones con un teclado, un ratón, un trackpad y un método de entrada virtuales en un escritorio Wayland (sway) sin pantalla.
+- **Teclado y ratón:** 105 comprobaciones con un teclado, un ratón, un trackpad y un método de entrada virtuales en un escritorio Wayland (sway) sin pantalla.
 
 Para construir el paquete Nix en un contenedor y pasar los dos últimos grupos con el resultado (capturas en `build/pruebas-nix`):
 

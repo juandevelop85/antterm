@@ -1234,8 +1234,8 @@ fn list(model: &impl IsA<gtk::SelectionModel>, bind: impl Fn(&glib::BoxedAnyObje
 fn editor(height: i32, name: &str) -> (gtk::TextView, gtk::Frame) {
     let t = gtk::TextView::builder().wrap_mode(gtk::WrapMode::WordChar).left_margin(6).right_margin(6).top_margin(5).bottom_margin(5).accepts_tab(false).build();
     named(&t, name);
-    ui::compose(&t);
     let f = gtk::Frame::builder().child(&gtk::ScrolledWindow::builder().child(&t).height_request(height).build()).build();
+    ui::compose(&t);
     (t, f)
 }
 

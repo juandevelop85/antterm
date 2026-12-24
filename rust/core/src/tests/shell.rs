@@ -286,7 +286,7 @@ fn mismo_entorno() {
         ("HISTCONTROL=ignoredups; shopt -s globstar; alias l=ls", "env | sort; echo $-; shopt; set -o; echo $HISTFILE $HISTSIZE $HISTFILESIZE $SHELLOPTS $BASHOPTS; echo ${ENV-no} ${POSIXLY_CORRECT-no}; alias; bind -v; trap; umask; echo $0; type -a test"),
         (
             "set -g a b; bind ctrl-t true; abbr l ls; function f --on-event fish_prompt; end",
-            "env | sort; set; functions -n; functions --no-details fish_prompt fish_mode_prompt; bind; abbr; complete | head -5; status; echo $fish_function_path; umask; functions --handlers",
+            "env | sort; set; functions -n; functions fish_prompt fish_mode_prompt; functions --details --verbose fish_prompt fish_mode_prompt; bind; abbr; complete | head -5; status; echo $fish_function_path; umask; functions --handlers",
         ),
     );
     let home = Home::new(rc);
@@ -302,7 +302,7 @@ fn mismo_entorno() {
             s
         });
         // `$_` guarda la ruta del último programa. En fish se ven nuestras variables y funciones, y lo que cambia cada vez.
-        let own = ["_=", "_ant_", "Event fish_", "fish_prompt _ant", "fish_pid ", "CMD_DURATION ", "history "];
+        let own = ["_=", "_ant_", "Event fish_", "fish_prompt _ant", "fish_pid ", "CMD_DURATION ", "history"];
         let clean = |s: &str| s.lines().filter(|l| !own.iter().any(|o| l.starts_with(o)) && !l.contains(" _ant_")).map(String::from).collect::<Vec<_>>();
         assert_eq!(clean(&a), clean(&b), "{env:?}")
     }
@@ -588,10 +588,13 @@ fn prompts() {
 /// Un prompt que se queda sin marcas no envía tampoco la de ejecución: la vista sigue siendo la clásica.
 #[test]
 fn tema_que_quita_las_marcas() {
+    if is_fish() {
+        return; // las suyas no están en el prompt
+    }
     let home = Home::new(by(
         "zle-line-init() { PS1='$ ' }; zle -N zle-line-init; unsetopt prompt_percent",
         "shopt -u promptvars",
-        "functions -e fish_prompt; cd /; set -g USER '$'",
+        "",
     ));
     let sh = open(&home, true, &[]);
     sh.text("$");
@@ -1538,24 +1541,116 @@ mod fish {
             assert!(!own || !sh.shown(sh.done().last()).contains("propio"))
         }
     }
-    /// Algo que cambia el prompt después de marcarlo lo deja sin tarjeta, pero intacto y sin romper las demás.
+    /// Aunque algo cambie el prompt justo antes de dibujarlo, o lo cambie entero, sigue habiendo tarjetas.
     #[test]
     #[ignore = "la ejecuta linux/test.sh con fish"]
-    fn prompt_sin_marcas() {
+    fn prompt_que_cambia_solo() {
         let home = Home::new("");
         let sh = start(&home);
-        sh.run("function f --on-event fish_prompt; test -e ~/quita; and function fish_prompt; echo 'otro> '; end; end");
-        ok(&sh.run("true"), "true");
-        sh.write("touch ~/quita\r");
+        sh.run("function f --on-event fish_prompt; test -e ~/otro; and function fish_prompt; echo 'otro> '; end; end");
+        ok(&sh.run("touch ~/otro"), "touch ~/otro");
         sh.text("\notro>");
-        sh.write("echo ho''la; rm ~/quita\r");
-        sh.text("\nhola");
-        sh.settle();
-        assert_eq!(sh.done().len(), 3);
-        let seen: Vec<_> = sh.visible().lines().map(|l| l.trim_end().to_string()).collect();
-        assert!(seen.join("\n").contains("otro> echo ho''la; rm ~/quita\nhola\n") && !sh.screen().contains("_ant"), "{seen:?}");
+        let c = sh.run("echo ho''la; rm ~/otro");
+        assert_eq!((sh.done().len(), sh.output(&c).as_str(), sh.active()), (3, "hola", true));
+        assert_eq!(sh.shown(Some(&c)).trim_end(), "echo ho''la; rm ~/otro\nhola")
+    }
+    /// `commandline -f repaint` redibuja el prompt, como hacen los temas que consultan Git aparte.
+    #[test]
+    #[ignore = "la ejecuta linux/test.sh con fish"]
+    fn prompt_redibujado() {
+        let home = Home::new(
+            "function fish_prompt; echo linea$n; echo -n '$ '; end; function fish_right_prompt; echo der; end\n\
+             function otra; set -g n $n x; commandline -f repaint; end; bind ctrl-t otra",
+        );
+        let sh = start(&home);
+        let id = sh.run("true").id;
+        for i in 1..=3 {
+            sh.write("\x14");
+            sh.wait("redibujado", |t| t.screen_text().matches("lineax").count() >= i.min(1));
+            std::thread::sleep(Duration::from_millis(100));
+            sh.wait("se puede repetir", |t| t.can_repeat(id));
+            sh.write("ab\x14");
+            std::thread::sleep(Duration::from_millis(200));
+            assert!(!sh.s.with(|t| t.can_repeat(id)));
+            sh.write("\x7f\x7f");
+            sh.wait("vacío", |t| t.can_repeat(id))
+        }
+        let c = sh.run("echo a");
+        assert_eq!((sh.shown(Some(&c)).lines().map(str::trim_end).collect::<Vec<_>>().join("|").as_str(), sh.done().len()), ("echo a|a", 2))
+    }
+    /// Lo que fish dice y hace con las funciones del usuario mientras se ejecuta algo, con y sin tarjetas.
+    #[test]
+    #[ignore = "la ejecuta linux/test.sh con fish"]
+    fn funciones_con_su_origen() {
+        for (own, save) in [(false, false), (false, true), (true, false), (true, true)] {
+            let [a, b] = [false, true].map(|cards| {
+                let home = Home::new("");
+                home.write("editor", "#!/bin/sh\necho \"$1\" >> ~/editado; cat \"$1\" >> ~/editado\nsed 's/[$] /nuevo> /' \"$1\" > ~/tmp && cat ~/tmp > \"$1\"\n");
+                std::fs::set_permissions(home.0.join("editor"), std::fs::Permissions::from_mode(0o755)).unwrap();
+                if own {
+                    std::fs::create_dir(home.0.join(".config/fish/functions")).unwrap();
+                    home.write(".config/fish/config.fish", "set -g fish_greeting\n");
+                    home.write(".config/fish/functions/fish_prompt.fish", "function fish_prompt\n    echo -n '$ '\nend\n")
+                }
+                let sh = open(&home, cards, &[("EDITOR", home.0.join("editor").to_str().unwrap())]);
+                sh.text("$");
+                sh.write("true\r");
+                let details = "functions --details --verbose fish_prompt; functions --details --verbose fish_mode_prompt; functions fish_prompt";
+                let edit = if save { "funced -s fish_prompt" } else { "funced fish_prompt" };
+                sh.write(&format!("begin; {details}; {edit}; {details}; echo fin; end > ~/dicho 2>&1\r"));
+                if !save {
+                    sh.text("[Y/n]");
+                    sh.write("n\r")
+                }
+                let said = wait_file(&home, "dicho");
+                sh.text("nuevo>");
+                assert_eq!(sh.s.with(|t| t.cards().count() > 0), cards);
+                // Las carpetas temporales cambian de nombre.
+                let clean = |s: String| {
+                    let s = s.replace(home.0.to_str().unwrap(), "~");
+                    s.lines().map(|l| if l.contains("/fish.") { "temporal".to_string() } else { l.to_string() }).collect::<Vec<_>>().join("\n")
+                };
+                let files = [".config/fish/config.fish", ".config/fish/functions/fish_prompt.fish", "editado"].map(|f| home.read(f).map(clean));
+                (clean(said), files)
+            });
+            assert_eq!(a, b, "{own} {save}");
+            assert!(b.0.contains("nuevo>") && !b.0.contains("ant.fish") && b.1[own as usize].as_ref().is_some_and(|s| s.contains("nuevo>")) == save, "{own} {save} {b:?}")
+        }
+    }
+    /// Un `fish_prompt.fish` editado aparte llega a las sesiones abiertas.
+    #[test]
+    #[ignore = "la ejecuta linux/test.sh con fish"]
+    fn prompt_editado_en_otro_sitio() {
+        let home = Home::new("");
+        std::fs::create_dir(home.0.join(".config/fish/functions")).unwrap();
+        home.write(".config/fish/config.fish", "set -g fish_greeting\n");
+        home.write(".config/fish/functions/fish_prompt.fish", "function fish_prompt; echo 'uno> '; end\n");
+        let sh = start(&home);
         ok(&sh.run("true"), "true");
-        assert_eq!((sh.done().len(), sh.active()), (4, true))
+        std::thread::sleep(Duration::from_millis(1100));
+        home.write(".config/fish/functions/fish_prompt.fish", "function fish_prompt; echo 'dos> '; end\n");
+        // fish tarda unos segundos en volver a mirar el archivo.
+        let end = Instant::now() + Duration::from_secs(60);
+        while !sh.screen().contains("dos>") {
+            assert!(Instant::now() < end, "{}", sh.screen());
+            std::thread::sleep(Duration::from_secs(1));
+            ok(&sh.run("true"), "true")
+        }
+        let c = sh.run("echo a");
+        assert_eq!(sh.output(&c), "a")
+    }
+    /// Sin su archivo, el script no hace ni dice nada.
+    #[test]
+    #[ignore = "la ejecuta linux/test.sh con fish"]
+    fn script_sin_clave() {
+        let home = Home::new("");
+        let sh = start(&home);
+        for args in ["", " /no/existe", " ''"] {
+            let c = sh.run(&format!("source ~/.cache/antterm/fish/ant.fish{args}"));
+            assert_eq!((sh.output(&c).as_str(), c.status.is_some()), ("", true), "{args}")
+        }
+        let c = sh.run("fish -c 'source ~/.cache/antterm/fish/ant.fish; functions -a | grep -c _ant_; set | grep -c _ant_'");
+        assert_eq!(sh.output(&c), "0\n0")
     }
     /// Volver a cargar la configuración no pierde ni duplica tarjetas.
     #[test]
