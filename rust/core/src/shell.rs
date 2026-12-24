@@ -30,7 +30,7 @@ pub fn cache_dir(env: &HashMap<String, String>) -> PathBuf {
 pub fn integrate(shell: &str, env: &HashMap<String, String>, cache: &Path) -> Option<Launch> {
     let key = new_key().ok()?;
     let name = shell.rsplit('/').next()?;
-    let mut vars = vec![("ANTTERM_KEY".to_string(), key.clone())];
+    let mut vars = vec![];
     // El script devuelve su valor a la variable que se usa para cargarlo.
     let mut replace = |name: &str, value: String| {
         vars.extend(env.get(name).map(|v| (format!("ANTTERM_{name}"), v.clone())));
@@ -53,8 +53,25 @@ pub fn integrate(shell: &str, env: &HashMap<String, String>, cache: &Path) -> Op
             replace("ENV", script);
             vec!["--posix".into()]
         }
+        // Su script se carga después de los archivos del usuario: la clave va en un archivo, que borra al leerlo, porque en
+        // el entorno la heredarían los programas que ellos arranquen.
+        "fish" => {
+            let dir = cache.join("fish");
+            install(cache, &dir, "ant.fish", include_str!("../shell/ant.fish"), &key).ok()?;
+            let file = dir.join(format!("{}.key", new_key().ok()?));
+            OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file).and_then(|mut f| f.write_all(key.as_bytes())).ok()?;
+            remove_old_keys(&dir);
+            let quoted = |p: &Path| Some(format!("'{}'", p.to_str()?.replace('\\', "\\\\").replace('\'', "\\'")));
+            return Some(Launch {
+                argv0: "-fish".into(),
+                args: vec!["--init-command".into(), format!("source {} {}", quoted(&dir.join("ant.fish"))?, quoted(&file)?)],
+                env: vec![],
+                key,
+            });
+        }
         _ => return None,
     };
+    vars.push(("ANTTERM_KEY".into(), key.clone()));
     Some(Launch { argv0: format!("-{name}"), args, env: vars, key })
 }
 
@@ -62,6 +79,16 @@ fn new_key() -> io::Result<String> {
     let mut b = [0u8; 16];
     fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
     Ok(b.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+/// Borra las claves que nadie leyó, por ejemplo porque config.fish arrancó otro programa en su lugar.
+fn remove_old_keys(dir: &Path) {
+    let old = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|d| d.as_secs() > 24 * 3600));
+    for f in fs::read_dir(dir).into_iter().flatten().flatten().map(|f| f.path()) {
+        if f.extension().is_some_and(|e| e == "key") && old(&f) {
+            let _ = fs::remove_file(f);
+        }
+    }
 }
 
 /// Escribe el script si cambió, sin que otro shell que arranque a la vez lo vea a medias.

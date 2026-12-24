@@ -3,6 +3,7 @@ use antterm_core::input::{ALT, CMD, CTRL, SHIFT};
 use antterm_core::{luminance, Config, KeyTrigger};
 use gtk::{gdk, gio, glib, pango, prelude::*};
 use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 
 thread_local! {
     /// La prueba de humo responde por sí misma a las confirmaciones.
@@ -166,6 +167,7 @@ pub fn ask(at: &impl IsA<gtk::Widget>, title: &str, text: &str, button: &str, go
     }
     let entry = gtk::Entry::builder().width_chars(34).activates_default(true).build();
     entry.update_property(&[gtk::accessible::Property::Label(title)]);
+    compose(&entry);
     let ok = gtk::Button::builder().label(button).css_classes(["suggested-action"]).halign(gtk::Align::End).sensitive(false).build();
     entry.connect_changed(glib::clone!(#[weak] ok, move |e| ok.set_sensitive(!e.text().trim().is_empty())));
     ok.connect_clicked(glib::clone!(#[weak] w, #[weak] entry, move |_| {
@@ -181,6 +183,45 @@ pub fn ask(at: &impl IsA<gtk::Widget>, title: &str, text: &str, button: &str, go
     w.set_child(Some(&b));
     w.set_default_widget(Some(&ok));
     w.present()
+}
+/// Teclas muertas y Compose en un campo de texto. Con GTK 4.24, el método de entrada de Wayland no hace nada con ellas:
+/// las que nadie quiso las compone otro contexto, como en `TerminalView::key_down`. Lo escrito a medias no se ve.
+pub fn compose(field: &impl IsA<gtk::Widget>) {
+    // `Entry` y `SearchEntry` llevan dentro el campo que recibe las teclas.
+    let field = field.dynamic_cast_ref::<gtk::Editable>().and_then(|e| e.delegate()).map_or(field.clone().upcast(), |d| d.upcast::<gtk::Widget>());
+    let (im, writes) = (gtk::IMContextSimple::new(), Rc::new(Cell::new(false)));
+    im.connect_commit(glib::clone!(#[weak] field, #[strong] writes, move |_, s| {
+        if writes.get() {
+            let selected = match field.downcast_ref::<gtk::TextView>() {
+                Some(v) => v.buffer().has_selection(),
+                None => field.dynamic_cast_ref::<gtk::Editable>().is_some_and(|e| e.selection_bounds().is_some()),
+            };
+            if selected {
+                field.emit_by_name::<()>("backspace", &[])
+            }
+            field.emit_by_name::<()>("insert-at-cursor", &[&s])
+        }
+    }));
+    let f = gtk::EventControllerFocus::new();
+    f.connect_leave(glib::clone!(#[strong] im, #[strong] writes, move |_| {
+        writes.set(false);
+        im.reset()
+    }));
+    field.add_controller(f);
+    // Antes que el campo, solo si ya está componiendo; después, solo para empezar con lo que él no quiso.
+    for phase in [gtk::PropagationPhase::Capture, gtk::PropagationPhase::Bubble] {
+        let k = gtk::EventControllerKey::new();
+        k.set_propagation_phase(phase);
+        k.connect_key_pressed(glib::clone!(#[strong] im, #[strong] writes, move |c, _, _, _| {
+            let composing = || !im.preedit_string().0.is_empty();
+            let e = c.current_event().and_then(|e| e.downcast::<gdk::KeyEvent>().ok()).filter(|e| !e.is_modifier());
+            let Some(e) = e.filter(|_| composing() == (phase == gtk::PropagationPhase::Capture)) else { return glib::Propagation::Proceed };
+            writes.set(composing());
+            let handled = im.filter_keypress(&e);
+            (if writes.get() { handled } else { composing() }).into()
+        }));
+        field.add_controller(k)
+    }
 }
 /// Texto con colores de diff en una ventana sobre la actual.
 pub fn show_diff(at: &impl IsA<gtk::Widget>, title: &str, text: &str) -> gtk::Window {

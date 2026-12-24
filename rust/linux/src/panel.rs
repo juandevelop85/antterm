@@ -1234,6 +1234,7 @@ fn list(model: &impl IsA<gtk::SelectionModel>, bind: impl Fn(&glib::BoxedAnyObje
 fn editor(height: i32, name: &str) -> (gtk::TextView, gtk::Frame) {
     let t = gtk::TextView::builder().wrap_mode(gtk::WrapMode::WordChar).left_margin(6).right_margin(6).top_margin(5).bottom_margin(5).accepts_tab(false).build();
     named(&t, name);
+    ui::compose(&t);
     let f = gtk::Frame::builder().child(&gtk::ScrolledWindow::builder().child(&t).height_request(height).build()).build();
     (t, f)
 }
@@ -1482,6 +1483,7 @@ fn build(root: &gtk::Box, me: &Weak<GitPanel>) -> Widgets {
     let form_note = wrapped("La rama no tiene commits propios todavía.", &["dim-label"]);
     let title = gtk::Entry::builder().placeholder_text("Título").build();
     named(&title, "Título de la PR");
+    ui::compose(&title);
     let typed = later(|p| {
         let s = p.s.borrow();
         let ready = s.busy.is_none() && s.snap.base.as_ref().is_some_and(|b| b.ahead > 0);

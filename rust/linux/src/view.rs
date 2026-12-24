@@ -703,6 +703,11 @@ impl TerminalView {
         let f = gtk::EventControllerFocus::new();
         f.connect_enter(glib::clone!(#[weak(rename_to = v)] self, move |_| {
             v.focus_changed();
+            // Si el foco viene de otro campo de la ventana, como el buscador, `is_focus` aún dice que no.
+            glib::idle_add_local_full(glib::Priority::DEFAULT, glib::clone!(#[weak] v, #[upgrade_or] glib::ControlFlow::Break, move || {
+                v.focus_changed();
+                glib::ControlFlow::Break
+            }));
             v.emit(ViewEvent::Focused)
         }));
         f.connect_leave(glib::clone!(#[weak(rename_to = v)] self, move |_| v.focus_changed()));
@@ -1304,6 +1309,7 @@ impl TerminalView {
             root.set_valign(gtk::Align::Start);
             let entry = gtk::SearchEntry::builder().placeholder_text("Buscar").width_chars(18).build();
             entry.update_property(&[gtk::accessible::Property::Label("Buscar en el terminal")]);
+            ui::compose(&entry);
             let label = gtk::Label::builder().width_chars(9).xalign(1.0).css_classes(["dim-label", "numeric"]).build();
             root.append(&entry);
             root.append(&label);

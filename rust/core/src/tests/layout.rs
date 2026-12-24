@@ -690,7 +690,7 @@ fn random() -> impl FnMut(usize) -> usize {
 fn igual_que_el_calculo_lineal() {
     let mut rnd = random();
     let pieces = [
-        "<A>", "<B>", "<C:ls>", "\r\n<C>", "<D:0>", "<D:1>", "<A>$ <B>", "<A>$ <B>\r\n", "<A>$ <B>fondo\r\n", "\r\n<C:ls>", "\r\n<D:0><A>dir\r\n$ <B>", "<L>", "<N>",
+        "<A>", "<B>", "<C:ls>", "\r\n<C>", "<D:0>", "<D:1>", "<A>$ <B>", "<A>$ <B>\r\n", "<A>$ <B>fondo\r\n", "\r\n<C:ls>", "\r\n<D:0><A>dir\r\n$ <B>", "<L>", "<N>", "<R>", "sin<D:0>⏎            ",
         "<A:l=1>$ <B>", "\r\n<A>dir\r\n$ <B>ls\r\n<C:ls>1\r\n2\r\n<D:0>", "\r\n<A>dir\r\n$ <B>ls\r\n<C:ls>1\r\n2\r\n<D:0>", "\r\n<A>$ <B>abc abc      hora\r\n<C:abc abc>x\r\n",
         "<A>$ <B>ls\x1b[9Ghora y mas\r\n<C:ls>1\r\n2", "<A>largo\r\n$ <B>ls\r\x1b[A\x1b[J> ls\r\n<C:ls>", "ls", "日", "\r\n", "\r\n\r\n\r\n", "\n", "\r", "0123456789",
         "\x1b[H", "\x1b[2J", "\x1b[3J", "\x1b[J", "\x1b[1J", "\x1b[K", "\x1b[A", "\x1b[3B", "\x1b[2L", "\x1b[2M", "\x1b[2S", "\x1b[T", "\x1bM", "\x1b[1;2r",

@@ -1,4 +1,5 @@
-//! Los shells instalados, con sus archivos de inicio en un HOME temporal: zsh en macOS y bash en Linux.
+//! El shell de inicio de sesión, con sus archivos en un HOME temporal: zsh en macOS y bash en el contenedor de Linux.
+//! `linux/test.sh` las repite allí con dos usuarios que entran con zsh y con fish.
 use super::pty::{Exit, Harness, LANG};
 use crate::input::CTRL;
 use crate::*;
@@ -11,18 +12,36 @@ use std::sync::mpsc::channel;
 use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
 
-const ZSH: bool = cfg!(target_os = "macos");
-const RC: &str = if ZSH { ".zshrc" } else { ".bash_profile" };
+/// El valor que corresponde al shell que se prueba.
+fn by<T>(zsh: T, bash: T, fish: T) -> T {
+    match session::login_shell().rsplit('/').next() {
+        Some("zsh") => zsh,
+        Some("bash") => bash,
+        Some("fish") => fish,
+        other => panic!("no hay pruebas para el shell de inicio de sesión: {other:?}"),
+    }
+}
+fn is_fish() -> bool {
+    by(false, false, true)
+}
+fn rc_file() -> &'static str {
+    by(".zshrc", ".bash_profile", ".config/fish/config.fish")
+}
+/// Una orden que termina con ese código.
+fn exit(code: i32) -> String {
+    by(format!("(exit {code})"), format!("(exit {code})"), format!("sh -c 'exit {code}'"))
+}
 
 struct Home(PathBuf);
 impl Home {
     fn new(rc: &str) -> Home {
         static N: AtomicUsize = AtomicUsize::new(0);
         let dir = std::env::temp_dir().join(format!("ant-shell-{}-{}", std::process::id(), N.fetch_add(1, Ordering::Relaxed)));
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join(if is_fish() { ".config/fish/conf.d" } else { "" })).unwrap();
         // macOS enlaza /var con /private/var.
         let h = Home(dir.canonicalize().unwrap());
-        h.write(RC, &format!("PS1='$ '\n{rc}\n"));
+        let prompt = by("PS1='$ '", "PS1='$ '", "function fish_prompt; echo -n '$ '; end; set -g fish_greeting");
+        h.write(rc_file(), &format!("{prompt}\n{rc}\n"));
         h
     }
     fn write(&self, name: &str, text: &str) {
@@ -74,7 +93,6 @@ impl std::ops::Deref for Sh {
     }
 }
 fn open(home: &Home, cards: bool, env: &[(&str, &str)]) -> Sh {
-    assert!(session::login_shell().ends_with(if ZSH { "/zsh" } else { "/bash" }), "estas pruebas usan el shell de inicio de sesión");
     let (tx, exit) = channel();
     let dir = home.0.to_str().unwrap();
     let mut o = SessionOptions { directory: Some(dir.into()), cards, ..Default::default() };
@@ -149,6 +167,19 @@ impl Sh {
         self.key(Key::Char('c'), CTRL);
         self.ready()
     }
+    /// Espera a que el shell acabe de redibujar su prompt, que puede contar como otro.
+    fn settle(&self) {
+        std::thread::sleep(Duration::from_millis(400));
+        self.prompt.set(0);
+        self.ready()
+    }
+    /// Escribe algo y lo cancela. fish vacía la línea y sigue en el mismo prompt.
+    fn cancel(&self, text: &str) {
+        self.write(text);
+        self.text(text);
+        self.key(Key::Char('c'), CTRL);
+        if is_fish() { self.wait("línea vacía", |t| !t.screen_text().contains(text)) } else { self.ready() }
+    }
 }
 fn wait_file(home: &Home, name: &str) -> String {
     let end = Instant::now() + Duration::from_secs(8);
@@ -179,7 +210,11 @@ fn ok(c: &Card, command: &str) {
 fn no_quedan_carpetas() {
     let dirs = Mutex::new(Vec::new());
     let test = |fail: bool| {
-        let home = Home::new(if ZSH { "HISTFILE=~/historial SAVEHIST=100; zshexit() { sleep 0.2; mkdir -p ~; echo > ~/tarde }" } else { "trap 'sleep 0.2; mkdir -p ~; echo > ~/tarde' EXIT" });
+        let home = Home::new(by(
+            "HISTFILE=~/historial SAVEHIST=100; zshexit() { sleep 0.2; mkdir -p ~; echo > ~/tarde }",
+            "trap 'sleep 0.2; mkdir -p ~; echo > ~/tarde' EXIT",
+            "function f --on-event fish_exit; sleep 0.2; mkdir -p ~; echo > ~/tarde; end",
+        ));
         dirs.lock().unwrap().push(home.0.clone());
         let sh = start(&home);
         sh.run("true");
@@ -209,13 +244,11 @@ fn ciclo_completo() {
     assert_eq!((c.command.as_deref(), c.status), (Some("sleep 9"), Some(130)));
     // Sin comando no hay tarjeta, ni con texto cancelado.
     sh.run("");
-    sh.write("cancelada");
-    sh.text("cancelada");
-    sh.interrupt();
+    sh.cancel("cancelada");
     assert_eq!(sh.done().len(), 3);
     assert!(!sh.visible().contains("cancelada"), "{}", sh.visible());
-    let c = sh.run("for i in 1 2\rdo echo n$i\rdone");
-    ok(&c, if ZSH { "for i in 1 2\ndo echo n$i\ndone" } else { "for i in 1 2; do echo n$i; done" });
+    let c = sh.run(by("for i in 1 2\rdo echo n$i\rdone", "for i in 1 2\rdo echo n$i\rdone", "for i in 1 2\recho n$i\rend"));
+    ok(&c, by("for i in 1 2\ndo echo n$i\ndone", "for i in 1 2; do echo n$i; done", "for i in 1 2\necho n$i\nend"));
     assert_eq!(sh.output(&c), "n1\nn2");
     // Sin salto final, y caracteres que hay que entrecomillar.
     let c = sh.run("printf '%s' 'a;b  ñ日'\"\\$x\"");
@@ -227,7 +260,7 @@ fn ciclo_completo() {
     sh.write("exit 7\r");
     assert_eq!(sh.code(), 7);
     let c = sh.done().pop().unwrap();
-    assert_eq!((c.command.as_deref(), c.status, c.duration.is_some()), (Some("exit 7"), None, true))
+    assert_eq!((c.command.as_deref(), c.status, c.duration.is_some()), (Some("exit 7"), by(None, None, Some(7)), true))
 }
 #[test]
 fn suspender_y_reanudar() {
@@ -242,29 +275,35 @@ fn suspender_y_reanudar() {
     std::thread::sleep(Duration::from_millis(100));
     sh.key(Key::Char('z'), CTRL);
     sh.ready();
-    assert_eq!(sh.done().pop().unwrap().status, Some(128 + libc::SIGTSTP));
+    // Para fish, suspenderlo no es un error.
+    assert_eq!(sh.done().pop().unwrap().status, Some(if is_fish() { 0 } else { 128 + libc::SIGTSTP }));
     ok(&sh.run("fg"), "fg")
 }
 #[test]
 fn mismo_entorno() {
-    let (rc, what) = if ZSH {
-        ("setopt hist_ignore_dups no_beep", "env | sort; echo $-; setopt; echo $HISTFILE $HISTSIZE $SAVEHIST $ZDOTDIR; alias; bindkey; trap; umask; echo $0")
-    } else {
-        ("HISTCONTROL=ignoredups; shopt -s globstar; alias l=ls", "env | sort; echo $-; shopt; set -o; echo $HISTFILE $HISTSIZE $HISTFILESIZE $SHELLOPTS $BASHOPTS; echo ${ENV-no} ${POSIXLY_CORRECT-no}; alias; bind -v; trap; umask; echo $0; type -a test")
-    };
+    let (rc, what) = by(
+        ("setopt hist_ignore_dups no_beep", "env | sort; echo $-; setopt; echo $HISTFILE $HISTSIZE $SAVEHIST $ZDOTDIR; alias; bindkey; trap; umask; echo $0"),
+        ("HISTCONTROL=ignoredups; shopt -s globstar; alias l=ls", "env | sort; echo $-; shopt; set -o; echo $HISTFILE $HISTSIZE $HISTFILESIZE $SHELLOPTS $BASHOPTS; echo ${ENV-no} ${POSIXLY_CORRECT-no}; alias; bind -v; trap; umask; echo $0; type -a test"),
+        (
+            "set -g a b; bind ctrl-t true; abbr l ls; function f --on-event fish_prompt; end",
+            "env | sort; set; functions -n; functions --no-details fish_prompt fish_mode_prompt; bind; abbr; complete | head -5; status; echo $fish_function_path; umask; functions --handlers",
+        ),
+    );
     let home = Home::new(rc);
     for env in [&[][..], &[("ENV", "/no/existe"), ("HISTFILE", "/tmp/ant-no-existe/h")], &[("ZDOTDIR", home.0.to_str().unwrap())]] {
         let [a, b] = [false, true].map(|cards| {
             let sh = open(&home, cards, env);
             sh.wait("prompt", |t| t.screen_text().contains('$'));
-            sh.write(&format!("({what}; echo fin) > ~/entorno 2>&1\r"));
+            let (open, close) = by(("(", ")"), ("(", ")"), ("begin; ", "; end"));
+            sh.write(&format!("{open}{what}; echo fin{close} > ~/entorno 2>&1\r"));
             let s = wait_file(&home, "entorno");
             assert_eq!(sh.s.with(|t| t.cards().count() > 0), cards);
             std::fs::remove_file(home.0.join("entorno")).unwrap();
             s
         });
-        // `$_` guarda la ruta del último programa.
-        let clean = |s: &str| s.lines().filter(|l| !l.starts_with("_=")).map(String::from).collect::<Vec<_>>();
+        // `$_` guarda la ruta del último programa. En fish se ven nuestras variables y funciones, y lo que cambia cada vez.
+        let own = ["_=", "_ant_", "Event fish_", "fish_prompt _ant", "fish_pid ", "CMD_DURATION ", "history "];
+        let clean = |s: &str| s.lines().filter(|l| !own.iter().any(|o| l.starts_with(o)) && !l.contains(" _ant_")).map(String::from).collect::<Vec<_>>();
         assert_eq!(clean(&a), clean(&b), "{env:?}")
     }
 }
@@ -273,22 +312,25 @@ fn mismo_entorno() {
 fn estado_intacto() {
     let home = Home::new("");
     let sh = start(&home);
-    sh.run("false | true | (exit 3)");
-    let all = if ZSH { "${pipestatus[*]}" } else { "${PIPESTATUS[*]}" };
-    assert_eq!(sh.output(&sh.run(&format!("echo \"$? {all}\""))), "3 1 0 3");
-    sh.run("echo uno dos");
-    let c = sh.run("echo \"<$_>\"");
-    assert_eq!(sh.output(&c), "<dos>");
-    sh.run("(exit 4)");
+    sh.run(&format!("false | true | {}", exit(3)));
+    let all = by("$? ${pipestatus[*]}", "$? ${PIPESTATUS[*]}", "$status $pipestatus");
+    assert_eq!(sh.output(&sh.run(&format!("echo \"{all}\""))), "3 1 0 3");
+    if !is_fish() {
+        sh.run("echo uno dos");
+        let c = sh.run("echo \"<$_>\"");
+        assert_eq!(sh.output(&c), "<dos>")
+    }
+    sh.run(&exit(4));
     sh.run("");
-    assert_eq!(sh.output(&sh.run("echo $?")), "4")
+    assert_eq!(sh.output(&sh.run(by("echo $?", "echo $?", "echo $status"))), "4")
 }
 #[test]
 fn sigue_siendo_login() {
-    let home = Home::new("");
-    home.write(if ZSH { ".zlogout" } else { ".bash_logout" }, "echo fin > ~/adios\n");
+    let home = Home::new(by("", "", "function f --on-event fish_exit; echo fin > ~/adios; end"));
+    home.write(by(".zlogout", ".bash_logout", "sobra"), "echo fin > ~/adios\n");
     let sh = start(&home);
-    ok(&sh.run(if ZSH { "[[ -o login ]]" } else { "shopt -q login_shell" }), if ZSH { "[[ -o login ]]" } else { "shopt -q login_shell" });
+    let login = by("[[ -o login ]]", "shopt -q login_shell", "status is-login");
+    ok(&sh.run(login), login);
     sh.write("exit\r");
     sh.code();
     assert_eq!(home.read("adios").as_deref(), Some("fin\n"))
@@ -296,8 +338,9 @@ fn sigue_siendo_login() {
 /// Con el prompt exportado, un shell abierto dentro no puede enviar marcas válidas.
 #[test]
 fn la_clave_no_se_hereda() {
-    let home = Home::new("export PS1='$ '\nexport PROMPT_COMMAND=:\nenv > ~/inicio");
-    home.write(if ZSH { ".zshenv" } else { ".profile" }, "env > ~/antes\n");
+    let export = "export PS1='$ '\nexport PROMPT_COMMAND=:\n";
+    let home = Home::new(&format!("{}env > ~/inicio", by(export, export, "")));
+    home.write(by(".zshenv", ".profile", ".config/fish/conf.d/a.fish"), "env > ~/antes\n");
     let sh = start(&home);
     sh.run("env > dentro; sh -c env >> dentro");
     let clean = |s: &str| !s.contains("ANTTERM_") && !s.contains("133;") && !s.contains("k=");
@@ -307,7 +350,7 @@ fn la_clave_no_se_hereda() {
         }
     }
     let before = sh.done().len();
-    for shell in [if ZSH { "zsh -f" } else { "bash --norc" }, "sh"] {
+    for shell in [by("zsh -f", "bash --norc", "fish"), "sh"] {
         sh.write(&format!("{shell}\r"));
         sh.wait("en marcha", |t| t.cards().next_back().unwrap().state == CardState::Running);
         sh.write("echo de''ntro\r");
@@ -319,16 +362,32 @@ fn la_clave_no_se_hereda() {
     }
     assert_eq!(sh.done().len(), before + 2)
 }
+/// El shell que sustituye al nuestro va sin tarjetas, y lo que se haga en él no se atribuye a la última.
+#[test]
+fn exec_de_otro_shell() {
+    let name = by("zsh", "bash", "fish");
+    let home = Home::new("");
+    let sh = start(&home);
+    ok(&sh.run("true"), "true");
+    let exec = format!("exec {name}");
+    sh.write(&format!("{exec}\r"));
+    sh.wait("cerrada", |t| t.cards().any(|c| c.state == CardState::Done && c.command.as_deref() == Some(&exec)));
+    assert!(sh.done().last().is_some_and(|c| c.incomplete));
+    sh.write("echo ho''la\r");
+    sh.text("\nhola");
+    assert!(!sh.shown(sh.done().last()).contains("hola") && !sh.screen().contains("133"));
+    assert_eq!(sh.done().len(), 2)
+}
 #[test]
 fn no_toca_archivos() {
     let home = Home::new("");
     for f in [".zshenv", ".zprofile", ".zlogin", ".zlogout", ".profile", ".bashrc", ".bash_logout"] {
         home.write(f, "# mío\n")
     }
-    let history = if ZSH { ".zsh_history" } else { ".bash_history" };
-    if ZSH {
-        home.write(RC, "PS1='$ '; SAVEHIST=10\n")
-    }
+    let history = by(".zsh_history", ".bash_history", ".local/share/fish/fish_history");
+    // El HISTFILE de macOS viene de /etc/zshrc.
+    let save = if cfg!(target_os = "macos") { "SAVEHIST=10" } else { "SAVEHIST=10 HISTFILE=~/.zsh_history" };
+    home.write(rc_file(), &by(format!("PS1='$ '; {save}\n"), "PS1='$ '\n".into(), "function fish_prompt; echo '$ '; end\n".into()));
     let before = home.files();
     let sh = start(&home);
     sh.run("echo guardado");
@@ -337,19 +396,24 @@ fn no_toca_archivos() {
     let mut after = home.files();
     let (text, _) = after.remove(&home.0.join(history)).expect("sin historial");
     assert!(String::from_utf8_lossy(&text).contains("echo guardado"));
+    if is_fish() {
+        // Las variables universales y las demás carpetas las crea fish la primera vez.
+        after.retain(|p, _| before.contains_key(p))
+    }
     assert_eq!(before, after)
 }
 /// Cada archivo se lee una vez y en su orden; en bash, solo el primero de los tres.
 #[test]
 fn archivos_de_inicio() {
     let home = Home::new("echo rc >> ~/orden");
-    let all = if ZSH { [".zshenv", ".zprofile", ".zlogin"] } else { [".bash_login", ".profile", ".bashrc"] };
+    let conf = [".config/fish/conf.d/1.fish", ".config/fish/conf.d/2.fish", ".profile"];
+    let all = by([".zshenv", ".zprofile", ".zlogin"], [".bash_login", ".profile", ".bashrc"], conf);
     for f in all {
         home.write(f, &format!("echo {f} >> ~/orden\n"))
     }
     drop(start(&home));
-    assert_eq!(home.read("orden").as_deref(), Some(if ZSH { ".zshenv\n.zprofile\nrc\n.zlogin\n" } else { "rc\n" }));
-    if ZSH {
+    assert_eq!(home.read("orden").as_deref(), Some(by(".zshenv\n.zprofile\nrc\n.zlogin\n", "rc\n", &format!("{}\n{}\nrc\n", conf[0], conf[1]))));
+    if by(true, false, false) {
         // El .zshenv del usuario puede llevar los demás a otra carpeta.
         std::fs::create_dir(home.0.join("otra")).unwrap();
         home.write(".zshenv", "ZDOTDIR=~/otra\n");
@@ -357,8 +421,8 @@ fn archivos_de_inicio() {
         let sh = start(&home);
         ok(&sh.run("true"), "true");
         sh.text("otra>")
-    } else {
-        for (gone, next) in [(RC, ".bash_login"), (".bash_login", ".profile")] {
+    } else if !is_fish() {
+        for (gone, next) in [(rc_file(), ".bash_login"), (".bash_login", ".profile")] {
             std::fs::remove_file(home.0.join(gone)).unwrap();
             std::fs::remove_file(home.0.join("orden")).unwrap();
             drop(start(&home));
@@ -381,13 +445,16 @@ fn carpetas_con_nombres_raros() {
 /// Opciones, alias y funciones del usuario que cambian cómo se interpreta un script.
 #[test]
 fn opciones_del_usuario() {
+    if is_fish() {
+        return fish::funciones_del_usuario()
+    }
     let names = ["printf", "print", "history", "local", "emulate", "builtin", "unset", "typeset", "set", "return"];
     let alias: String = names.iter().map(|n| format!("alias {n}='echo MAL'\n")).collect();
-    let rc = if ZSH {
-        "setopt KSH_ARRAYS SH_WORD_SPLIT NO_UNSET EXTENDED_GLOB NULL_GLOB ALL_EXPORT WARN_CREATE_GLOBAL PROMPT_SUBST NO_MULTIBYTE\ntrap 'echo mal >> ~/err' ZERR\n"
-    } else {
-        "set -u; set -a; set -E; shopt -s extglob nullglob nocasematch\nIFS=0123456789k\ntrap 'echo mal >> ~/err' ERR\nprintf() { echo MAL; }\nhistory() { echo MAL; }\n"
-    };
+    let rc = by(
+        "setopt KSH_ARRAYS SH_WORD_SPLIT NO_UNSET EXTENDED_GLOB NULL_GLOB ALL_EXPORT WARN_CREATE_GLOBAL PROMPT_SUBST NO_MULTIBYTE\ntrap 'echo mal >> ~/err' ZERR\n",
+        "set -u; set -a; set -E; shopt -s extglob nullglob nocasematch\nIFS=0123456789k\ntrap 'echo mal >> ~/err' ERR\nprintf() { echo MAL; }\nhistory() { echo MAL; }\n",
+        "",
+    );
     let home = Home::new(&format!("{rc}{alias}"));
     let sh = start(&home);
     ok(&sh.run("echo hola"), "echo hola");
@@ -397,7 +464,7 @@ fn opciones_del_usuario() {
     assert!(!sh.screen().contains("MAL"), "{}", sh.screen());
     // Solo salta por lo que falla el usuario: `grep`.
     assert_eq!(home.read("err").as_deref(), Some("mal\n"));
-    if !ZSH {
+    if by(false, true, false) {
         // Termina al fallar una orden, no antes.
         sh.run("trap - ERR; set -e");
         ok(&sh.run("true"), "true")
@@ -408,7 +475,7 @@ fn opciones_del_usuario() {
 fn traza() {
     let home = Home::new("");
     let sh = start(&home);
-    sh.run("set -x");
+    sh.run(by("set -x", "set -x", "set -g fish_trace 1"));
     let c = sh.run("echo hola");
     ok(&c, "echo hola");
     sh.run("");
@@ -418,25 +485,28 @@ fn traza() {
 /// La salida del shell va a un archivo: las marcas siguen llegando a la pantalla y no al archivo.
 #[test]
 fn salida_redirigida() {
+    if is_fish() {
+        return // No puede redirigir su propia salida.
+    }
     let home = Home::new("");
     let sh = start(&home);
     sh.run("exec 3>&1 > ~/salida");
     ok(&sh.run("echo hola"), "echo hola");
     ok(&sh.run("exec >&3 3>&-"), "exec >&3 3>&-");
-    assert_eq!(home.read("salida").as_deref(), Some("hola\n"))
+    // El /etc/zsh/zshrc de Debian cambia el modo del teclado en cada prompt, también sin tarjetas.
+    let text = home.read("salida").unwrap().replace("\x1b[?1h\x1b=", "").replace("\x1b[?1l\x1b>", "");
+    assert_eq!(text, "hola\n")
 }
 /// Un tema que escribe una línea en blanco antes de cada prompt.
 #[test]
 fn cancelar_con_linea_en_blanco() {
-    let home = Home::new(if ZSH { "precmd_functions+=(t); t() { print }" } else { "PROMPT_COMMAND=echo" });
+    let home = Home::new(by("precmd_functions+=(t); t() { print }", "PROMPT_COMMAND=echo", "function t --on-event fish_prompt; echo; end"));
     let sh = start(&home);
     sh.run("echo hola");
-    sh.write("cancelada");
-    sh.text("cancelada");
-    sh.interrupt();
+    sh.cancel("cancelada");
     assert!(!sh.visible().contains("cancelada") && sh.visible().contains("hola"), "{}", sh.visible());
     // Un aviso de un proceso en segundo plano no se pierde.
-    sh.run("(sleep 0.3; echo fondo) &");
+    sh.run(by("(sleep 0.3; echo fondo) &", "(sleep 0.3; echo fondo) &", "sh -c 'sleep 0.3; echo fondo' &"));
     sh.text("$ fondo");
     sh.run("");
     assert!(sh.visible().contains("fondo"), "{}", sh.visible())
@@ -444,7 +514,7 @@ fn cancelar_con_linea_en_blanco() {
 #[test]
 fn prompts() {
     // Nombre, archivo de inicio y si se conoce todo lo que tapa el prompt al ejecutar.
-    let themes: &[(&str, &str, bool)] = if ZSH {
+    let themes: &[(&str, &str, bool)] = by(
         &[
             ("varias líneas", "PS1=$'%~ PRO\\nPRO %# '", true),
             ("parte derecha", "RPS1='PRO %D{%H}'", true),
@@ -454,8 +524,7 @@ fn prompts() {
             ("añadido después", "f() { precmd_functions+=(g); precmd_functions=(${precmd_functions:#f}) }; g() { PS1='PRO> ' }; precmd_functions+=(f)", true),
             ("se acorta", "PS1=$'PRO largo\\nPRO> '; a() { PS1='> '; zle .reset-prompt; PS1=$'PRO largo\\nPRO> '; zle .accept-line }; zle -N accept-line a", false),
             ("modo vi", "bindkey -v; KEYTIMEOUT=1; m=I; setopt prompt_subst; PS1='PRO $m '; zle-keymap-select() { m=$KEYMAP; zle reset-prompt }; zle -N zle-keymap-select", true),
-        ]
-    } else {
+        ],
         &[
             ("varias líneas", "PS1='\\w PRO\\nPRO \\$ '", true),
             ("parte derecha", "PS1='\\[\\e7\\e[70GPRO\\e8\\]PRO '", true),
@@ -467,8 +536,19 @@ fn prompts() {
             ("sustituido", "f() { PROMPT_COMMAND=g; }; g() { PS1='PRO> '; }; PROMPT_COMMAND=f", true),
             ("añadido por una orden", "f() { ((n++ == 1)) && PROMPT_COMMAND+=(g); }; g() { PS1='PRO> '; }; PROMPT_COMMAND=(f)", true),
             ("modo vi", "set -o vi; bind 'set show-mode-in-prompt on'; PS1='PRO '", true),
-        ]
-    };
+        ],
+        &[
+            ("varias líneas", "function fish_prompt; echo PRO $PWD; echo 'PRO $ '; end", true),
+            ("acaba en salto de línea", "function fish_prompt; printf 'PRO\\nPRO\\n\\n'; end", true),
+            ("parte derecha", "function fish_prompt; echo 'PRO '; end; function fish_right_prompt; echo PRO; end", true),
+            ("con colores y título", "function fish_prompt; set_color -b blue white; echo -n PRO; set_color normal; printf '\\e]0;t\\a '; end", true),
+            ("reescrito en cada prompt", "function f --on-event fish_prompt; function fish_prompt; echo 'PRO '; end; end", true),
+            ("sin nada", "function fish_prompt; end", true),
+            ("modo vi", "fish_vi_key_bindings; function fish_prompt; echo 'PRO '; end", true),
+            ("modo vi propio", "fish_vi_key_bindings; function fish_mode_prompt; echo \"PRO <$fish_bind_mode> \"; end; function fish_prompt; echo 'PRO '; end", true),
+            ("modo vi sin aviso", "fish_vi_key_bindings; functions -e fish_mode_prompt; function fish_prompt; echo 'PRO '; end", true),
+        ],
+    );
     for (name, rc, hidden) in themes {
         let home = Home::new(rc);
         let sh = start(&home);
@@ -481,17 +561,18 @@ fn prompts() {
         sh.prompt.set(0);
         sh.ready();
         ok(&sh.run("echo hola"), "echo hola");
-        let c = sh.run("(exit 5)");
-        assert_eq!((c.command.as_deref(), c.status), (Some("(exit 5)"), Some(5)), "{name}");
+        let five = exit(5);
+        let c = sh.run(&five);
+        assert_eq!((c.command.as_deref(), c.status), (Some(five.as_str()), Some(5)), "{name}");
         if *hidden {
             let v = sh.visible();
             let first = v.find("echo hola").unwrap_or_else(|| panic!("{name}: {v}"));
-            let last = v.find("(exit 5)").unwrap();
+            let last = v.find(&five).unwrap();
             assert!(!v[first..last].contains("PRO") && sh.active(), "{name}: {v}")
         }
         // Redibujar repite las marcas y no crea tarjetas.
         let n = sh.done().len();
-        if *name != "modo vi" {
+        if !name.starts_with("modo vi") {
             sh.write("echo \x0c");
             std::thread::sleep(Duration::from_millis(50));
             ok(&sh.run("dos"), "echo dos");
@@ -500,14 +581,18 @@ fn prompts() {
             sh.write("echo ab\x1b");
             std::thread::sleep(Duration::from_millis(700));
             ok(&sh.run("xiXY"), "echo XYa");
-            assert!(!sh.screen().contains("(ins)\n"), "{}", sh.screen())
+            assert!(!["(ins)\n", "[I]\n", "<insert>\n"].iter().any(|m| sh.screen().contains(m)), "{}", sh.screen())
         }
     }
 }
 /// Un prompt que se queda sin marcas no envía tampoco la de ejecución: la vista sigue siendo la clásica.
 #[test]
 fn tema_que_quita_las_marcas() {
-    let home = Home::new(if ZSH { "zle-line-init() { PS1='$ ' }; zle -N zle-line-init; unsetopt prompt_percent" } else { "shopt -u promptvars" });
+    let home = Home::new(by(
+        "zle-line-init() { PS1='$ ' }; zle -N zle-line-init; unsetopt prompt_percent",
+        "shopt -u promptvars",
+        "functions -e fish_prompt; cd /; set -g USER '$'",
+    ));
     let sh = open(&home, true, &[]);
     sh.text("$");
     sh.write("echo ho''la\r");
@@ -1052,12 +1137,12 @@ PROMPT_COMMAND=$__bp_install_string"#,
     }
 }
 
-#[cfg(target_os = "macos")]
 mod zsh {
     use super::*;
 
     /// Los temas que hacen el prompt en un precmd tienen tarjeta desde el primer comando.
     #[test]
+    #[cfg_attr(target_os = "linux", ignore = "la ejecuta linux/test.sh con zsh")]
     fn primer_prompt() {
         let hook = "autoload -Uz add-zsh-hook; f() { PROMPT='PRO> ' }; add-zsh-hook precmd f";
         for (rc, exact) in [
@@ -1097,6 +1182,7 @@ mod zsh {
     }
     /// Si el usuario envuelve el `precmd` que encuentra, el suyo sigue ahí en todos los prompts.
     #[test]
+    #[cfg_attr(target_os = "linux", ignore = "la ejecuta linux/test.sh con zsh")]
     fn precmd_que_envuelve_al_anterior() {
         for rc in [
             "functions[viejo]=$functions[precmd]; precmd() { local s=$?; viejo; ((++n)); PS1=\"[$n $s]> \" }",
@@ -1127,6 +1213,7 @@ mod zsh {
     }
     /// `vared` lee como el prompt, y la tarjeta se cierra antes de tiempo.
     #[test]
+    #[cfg_attr(target_os = "linux", ignore = "la ejecuta linux/test.sh con zsh")]
     fn vared_cierra_la_tarjeta() {
         let home = Home::new("");
         let sh = start(&home);
@@ -1144,6 +1231,7 @@ mod zsh {
     }
     /// zsh señala con `%` la salida sin salto final: se ve, pero no se copia.
     #[test]
+    #[cfg_attr(target_os = "linux", ignore = "la ejecuta linux/test.sh con zsh")]
     fn marca_de_zsh_en_la_salida() {
         let copied = |sh: &Sh, command: &str, text: &str| {
             let c = sh.run(command);
@@ -1201,6 +1289,7 @@ mod zsh {
     }
     /// Si unos archivos quitan los avisos, la tarjeta se cierra en el prompt y sigue la vista clásica.
     #[test]
+    #[cfg_attr(target_os = "linux", ignore = "la ejecuta linux/test.sh con zsh")]
     fn avisos_quitados() {
         for fast in [false, true] {
             let home = Home::new("");
@@ -1222,6 +1311,7 @@ mod zsh {
     }
     /// Usa el oh-my-zsh instalado sin escribir en él.
     #[test]
+    #[cfg_attr(target_os = "linux", ignore = "la ejecuta linux/test.sh con zsh")]
     fn oh_my_zsh() {
         let omz = PathBuf::from(session::home()).join(".oh-my-zsh");
         if !omz.join("oh-my-zsh.sh").exists() {
@@ -1246,7 +1336,7 @@ mod zsh {
         for theme in ["agnoster", "robbyrussell"] {
             let home = Home::new("");
             home.write(
-                RC,
+                rc_file(),
                 &format!(
                     "export ZSH={}\nZSH_CACHE_DIR=~/cache\nZSH_COMPDUMP=~/dump\nHISTFILE=~/h\nzstyle ':omz:update' mode disabled\nZSH_DISABLE_COMPFIX=true\nZSH_THEME={theme}\nplugins=(git)\nsource $ZSH/oh-my-zsh.sh\n",
                     omz.display()
@@ -1273,6 +1363,7 @@ mod zsh {
     }
     /// Lo que se ejecutó, aunque zsh no lo guarde en su historial.
     #[test]
+    #[cfg_attr(target_os = "linux", ignore = "la ejecuta linux/test.sh con zsh")]
     fn historial_en_zsh() {
         for rc in ["setopt hist_ignore_space hist_ignore_all_dups", "setopt hist_no_store", "zshaddhistory() { return 1 }", "HISTSIZE=0", "unset HISTFILE"] {
             let home = Home::new(rc);
@@ -1288,6 +1379,7 @@ mod zsh {
     }
     /// Los atajos de fzf llaman a los precmd desde un widget: el prompt sigue siendo el mismo.
     #[test]
+    #[cfg_attr(target_os = "linux", ignore = "la ejecuta linux/test.sh con zsh")]
     fn precmd_desde_un_widget() {
         let home = Home::new("w() { cd /; local f; for f in $precmd_functions; do $f; done; zle reset-prompt }; zle -N w; bindkey '^T' w");
         let sh = start(&home);
@@ -1302,6 +1394,7 @@ mod zsh {
     }
     /// El bash de macOS es anterior a 4.4: carga los mismos archivos y no envía marcas.
     #[test]
+    #[cfg(target_os = "macos")]
     fn bash_antiguo() {
         let home = Home::new("");
         home.write(".bash_profile", "PS1='listo> '; PROMPT_COMMAND=:\n");
@@ -1316,6 +1409,196 @@ mod zsh {
     }
 }
 
+mod fish {
+    use super::*;
+
+    /// Los alias y funciones del usuario no cambian lo nuestro ni lo suyo.
+    pub(super) fn funciones_del_usuario() {
+        let names = ["printf", "isatty", "rm"];
+        let rc: String = names.iter().map(|n| format!("function {n}; command echo MAL; end\n")).collect();
+        let home = Home::new(&format!("function fish_prompt; string collect -- '$ '; end\n{rc}set -g IFS k"));
+        let [a, b] = [false, true].map(|cards| {
+            let sh = open(&home, cards, &[]);
+            for (i, c) in ["true", "cd /", "env | grep -c -e 133 -e ANTTERM"].iter().enumerate() {
+                sh.wait("prompt", |t| t.screen_text().lines().filter(|l| l.starts_with('$')).count() == i + 1);
+                sh.write(&format!("{c}\r"))
+            }
+            sh.text("\n0\n$");
+            if cards {
+                sh.ready();
+                let c = sh.done().pop().unwrap();
+                assert_eq!((c.directory.as_str(), sh.done().len(), sh.active()), ("/", 3, true))
+            }
+            sh.screen()
+        });
+        // Las del propio fish también usan estas: se ve lo mismo que sin tarjetas.
+        assert_eq!(a, b);
+        assert_eq!(std::fs::read_dir(home.0.join(".cache/antterm/fish")).unwrap().count(), 1)
+    }
+    /// fish envía sus propias marcas, sin clave, y pregunta cosas al terminal: ni duplican tarjetas ni dejan nada escrito.
+    #[test]
+    #[ignore = "la ejecuta linux/test.sh con fish"]
+    fn marcas_y_preguntas_propias() {
+        let home = Home::new("");
+        let sh = start(&home);
+        for i in 1..=3 {
+            let c = sh.run(&format!("echo n{i}"));
+            assert_eq!((sh.done().len(), sh.output(&c)), (i, format!("n{i}")))
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(sh.screen().trim_end(), "$ echo n1\nn1\n$ echo n2\nn2\n$ echo n3\nn3\n$");
+        // Una línea en blanco no es un comando.
+        sh.run("   ");
+        assert_eq!(sh.done().len(), 3);
+        // Un error de sintaxis no se ejecuta, y lo escrito sigue ahí.
+        sh.write("echo )\r");
+        sh.text("Unexpected ')'");
+        sh.settle();
+        sh.write("\x7fb");
+        let c = sh.run("");
+        ok(&c, "echo b");
+        assert_eq!((sh.done().len(), sh.output(&c).as_str()), (4, "b"));
+        assert!(sh.visible().contains("Unexpected"), "{}", sh.visible())
+    }
+    /// fish señala con `⏎` la salida sin salto final: se ve, pero no se copia.
+    #[test]
+    #[ignore = "la ejecuta linux/test.sh con fish"]
+    fn marca_de_salida_sin_salto() {
+        let home = Home::new("");
+        let sh = start(&home);
+        let cols = sh.s.with(|t| t.cols());
+        for (command, text) in [("printf sin".into(), "sin".to_string()), ("printf 'a\\nb⏎'".into(), "a\nb⏎".into()), ("echo '⏎'".into(), "⏎".into())]
+            .into_iter()
+            .chain([0, 1, 2].map(|less| (format!("string repeat -N -n {} x", cols - less), "x".repeat(cols - less))))
+        {
+            let c = sh.run(&command);
+            assert_eq!((sh.output(&c), c.incomplete), (text, false), "{command}\n{}", sh.screen())
+        }
+        assert!(sh.screen().contains("x⏎"))
+    }
+    /// `read` escribe un prompt como el del shell: la tarjeta sigue en marcha hasta que acaba el comando.
+    #[test]
+    #[ignore = "la ejecuta linux/test.sh con fish"]
+    fn read_no_cierra_la_tarjeta() {
+        let home = Home::new("");
+        let sh = start(&home);
+        let c = "read -P 'dime ' x; echo fin $x; sh -c 'exit 7'";
+        sh.write(&format!("{c}\r"));
+        sh.text("\ndime");
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(sh.s.with(|t| t.cards().next_back().unwrap().state), CardState::Running);
+        sh.write("algo");
+        let c2 = sh.run("");
+        assert_eq!((c2.command.as_deref(), c2.status, c2.incomplete), (Some(c), Some(7), false));
+        assert!(sh.output(&c2).ends_with("fin algo"), "{}", sh.output(&c2))
+    }
+    /// Lo que el usuario ejecuta encuentra su prompt, no el nuestro: un entorno de Python lo copia, y `funcsave` lo guarda.
+    #[test]
+    #[ignore = "la ejecuta linux/test.sh con fish"]
+    fn prompt_cambiado_a_mano() {
+        let home = Home::new("");
+        home.write("activar.fish", "functions -c fish_prompt _old; function fish_prompt; echo -n '(venv) '; _old; end\nfunction quitar; functions -e fish_prompt; functions -c _old fish_prompt; functions -e _old; end\n");
+        let sh = start(&home);
+        for _ in 0..2 {
+            sh.write("\r");
+            sh.ready();
+            ok(&sh.run("source ~/activar.fish"), "source ~/activar.fish");
+            sh.text("(venv) $");
+            ok(&sh.run("true"), "true");
+            ok(&sh.run("quitar"), "quitar")
+        }
+        ok(&sh.run("funcsave fish_prompt fish_mode_prompt"), "funcsave fish_prompt fish_mode_prompt");
+        let saved = home.read(".config/fish/functions/fish_prompt.fish").unwrap() + &home.read(".config/fish/functions/fish_mode_prompt.fish").unwrap();
+        assert!(saved.contains("echo -n '$ '") && saved.contains("fish_default_mode_prompt") && !saved.contains("_ant"), "{saved}");
+        ok(&sh.run("function fish_prompt; echo 'nuevo> '; end"), "function fish_prompt; echo 'nuevo> '; end");
+        ok(&sh.run("true"), "true");
+        sh.write("functions -e fish_prompt fish_mode_prompt\r");
+        sh.text("con-fish@");
+        sh.write("echo ho''la\r");
+        sh.text("\nhola");
+        assert!(!sh.screen().contains("_ant"), "{}", sh.screen())
+    }
+    /// Una función autocargada, como la que guarda `funcsave` o la que trae fish.
+    #[test]
+    #[ignore = "la ejecuta linux/test.sh con fish"]
+    fn prompt_autocargado() {
+        for own in [false, true] {
+            let home = Home::new("");
+            home.write(".config/fish/config.fish", "set -g fish_greeting\n");
+            if own {
+                std::fs::create_dir(home.0.join(".config/fish/functions")).unwrap();
+                home.write(".config/fish/functions/fish_prompt.fish", "function fish_prompt\n    echo 'propio> '\nend\n")
+            }
+            let sh = start(&home);
+            sh.text(if own { "propio>" } else { "con-fish@" });
+            for _ in 0..2 {
+                ok(&sh.run("true"), "true");
+                assert_eq!(sh.run("false").status, Some(1))
+            }
+            assert!(!own || !sh.shown(sh.done().last()).contains("propio"))
+        }
+    }
+    /// Algo que cambia el prompt después de marcarlo lo deja sin tarjeta, pero intacto y sin romper las demás.
+    #[test]
+    #[ignore = "la ejecuta linux/test.sh con fish"]
+    fn prompt_sin_marcas() {
+        let home = Home::new("");
+        let sh = start(&home);
+        sh.run("function f --on-event fish_prompt; test -e ~/quita; and function fish_prompt; echo 'otro> '; end; end");
+        ok(&sh.run("true"), "true");
+        sh.write("touch ~/quita\r");
+        sh.text("\notro>");
+        sh.write("echo ho''la; rm ~/quita\r");
+        sh.text("\nhola");
+        sh.settle();
+        assert_eq!(sh.done().len(), 3);
+        let seen: Vec<_> = sh.visible().lines().map(|l| l.trim_end().to_string()).collect();
+        assert!(seen.join("\n").contains("otro> echo ho''la; rm ~/quita\nhola\n") && !sh.screen().contains("_ant"), "{seen:?}");
+        ok(&sh.run("true"), "true");
+        assert_eq!((sh.done().len(), sh.active()), (4, true))
+    }
+    /// Volver a cargar la configuración no pierde ni duplica tarjetas.
+    #[test]
+    #[ignore = "la ejecuta linux/test.sh con fish"]
+    fn recargar() {
+        let home = Home::new("function f --on-event fish_prompt; echo uno >> ~/log; end");
+        let sh = start(&home);
+        for i in 1..=3 {
+            ok(&sh.run("source ~/.config/fish/config.fish"), "source ~/.config/fish/config.fish");
+            assert_eq!(sh.done().len(), i)
+        }
+        sh.run("rm ~/log");
+        assert_eq!(home.read("log").as_deref(), Some("uno\n"))
+    }
+    /// Si el prompt no cabe, fish lo recorta y escribe `…` delante de nuestra marca.
+    #[test]
+    #[ignore = "la ejecuta linux/test.sh con fish"]
+    fn prompt_que_no_cabe() {
+        let home = Home::new("function fish_prompt; echo 'una carpeta con un nombre muy largo $ '; end");
+        let sh = start(&home);
+        for cols in [20, 8, 60] {
+            sh.s.resize(cols, 24, (8, 16));
+            sh.settle();
+            sh.run("printf x");
+            let c = sh.run("echo a");
+            assert_eq!((c.command.as_deref(), sh.output(&c).as_str(), sh.active()), (Some("echo a"), "a", true), "{cols}\n{}", sh.screen())
+        }
+    }
+    /// Con el atajo de versiones anteriores, Ctrl+C deja la línea cancelada y abre otro prompt.
+    #[test]
+    #[ignore = "la ejecuta linux/test.sh con fish"]
+    fn ctrl_c_con_otro_prompt() {
+        let home = Home::new("bind ctrl-c cancel-commandline");
+        let sh = start(&home);
+        ok(&sh.run("echo hola"), "echo hola");
+        sh.write("cancelada");
+        sh.text("cancelada");
+        sh.interrupt();
+        ok(&sh.run("true"), "true");
+        assert!(sh.done().len() == 2 && !sh.visible().contains("cancelada"), "{}", sh.visible())
+    }
+}
+
 // --- integrate
 
 fn env(v: &[(&str, &str)]) -> HashMap<String, String> {
@@ -1326,7 +1609,7 @@ fn que_shells_se_integran() {
     let home = Home::new("");
     let cache = home.0.join("a/b c");
     let run = |shell: &str, e: &[(&str, &str)]| shell::integrate(shell, &env(e), &cache);
-    for s in ["/usr/bin/fish", "/bin/sh", "/bin/dash", "zsh2", ""] {
+    for s in ["/bin/sh", "/bin/dash", "zsh2", ""] {
         assert!(run(s, &[]).is_none(), "{s}")
     }
     assert_eq!(run("/bin/bash", &[]).is_none(), cfg!(target_os = "macos"));
@@ -1357,9 +1640,26 @@ fn que_shells_se_integran() {
     run("/bin/zsh", &[]).unwrap();
     assert_eq!(time(&script), before);
     assert_eq!(std::fs::read_dir(ours).unwrap().count(), 1);
+    // La clave de fish va en un archivo de nombre distinto, no en el entorno ni a la vista de `ps`.
+    let f = run("/usr/bin/fish", &[]).unwrap();
+    let dir = cache.join("fish");
+    let keys = || std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|e| e == "key")).collect::<Vec<_>>();
+    let file = keys().pop().unwrap();
+    assert_eq!((f.argv0.as_str(), f.env.len(), f.args[0].as_str(), f.args.len()), ("-fish", 0, "--init-command", 2));
+    assert_eq!(f.args[1], format!("source '{}' '{}'", dir.join("ant.fish").display(), file.display()));
+    assert!(std::fs::read_to_string(&file).unwrap() == f.key && !f.args[1].contains(&f.key) && (mode(&dir), mode(&file)) == (0o700, 0o600));
+    // Las que nadie leyó se borran al día siguiente.
+    let day = SystemTime::now() - Duration::from_secs(25 * 3600);
+    std::fs::File::options().write(true).open(&file).unwrap().set_modified(day).unwrap();
+    run("/usr/bin/fish", &[]).unwrap();
+    assert!(keys().len() == 1 && !file.exists());
+    let quoted = shell::integrate("/usr/bin/fish", &env(&[]), &home.0.join("a'b\\c")).unwrap();
+    assert!(quoted.args[1].contains("/a\\'b\\\\c/fish/ant.fish'"), "{}", quoted.args[1]);
     // Sin poder escribir: vista clásica.
     home.write("archivo", "");
-    assert!(shell::integrate("/bin/zsh", &env(&[]), &home.0.join("archivo/x")).is_none());
+    for s in ["/bin/zsh", "/usr/bin/fish"] {
+        assert!(shell::integrate(s, &env(&[]), &home.0.join("archivo/x")).is_none())
+    }
     // bash expande el valor de ENV.
     assert!(shell::integrate("/opt/bin/bash", &env(&[]), &home.0.join("a$b")).is_none())
 }

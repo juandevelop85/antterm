@@ -63,9 +63,10 @@ class Pointer(Client):
 class InputMethod(Client):
     """Un método de entrada como los de verdad (zwp_input_method_v2): se queda con las teclas y escribe «á» con ´ y a."""
     def __init__(self):
-        super().__init__("wl_seat", "zwp_input_method_manager_v2"); self.seen, self.serial = [], 0
+        super().__init__("wl_seat", "zwp_input_method_manager_v2"); self.seen, self.serial, self.keys = [], 0, 6
         self.send(5, 0, struct.pack("=II", 4, 6)); threading.Thread(target=self.run, daemon=True).start(); time.sleep(0.3)
-    def grab(self): self.send(6, 5, struct.pack("=I", 7)); time.sleep(0.3)
+    def grab(self): self.keys += 1; self.send(6, 5, struct.pack("=I", self.keys)); time.sleep(0.3)
+    def release(self): self.send(self.keys, 0, b""); time.sleep(0.3)
     def run(self):
         data, fds, names = b"", [], {}
         while True:
@@ -76,11 +77,11 @@ class InputMethod(Client):
             while len(data) >= 8 and len(data) >= (n := struct.unpack("=I", data[4:8])[0] >> 16):
                 obj, op, body, data = struct.unpack("=I", data[:4])[0], struct.unpack("=I", data[4:8])[0] & 0xFFFF, data[8:n], data[n:]
                 if obj == 6 and op == 5: self.serial += 1
-                elif obj == 7 and op == 0:
+                elif obj == self.keys > 6 and op == 0:
                     fd = fds.pop(0); keymap = os.pread(fd, struct.unpack("=II", body)[1], 0).decode(); os.close(fd)
                     codes = dict(re.findall(r"<(\w+)>\s*=\s*(\d+)", keymap))
                     names = {int(codes[k]): {"0xfe51": "dead_acute", "0x61": "a"}.get(v, v) for k, v in re.findall(r"key\s*<(\w+)>\s*{\s*\[\s*(\w+)", keymap) if k in codes}
-                elif obj == 7 and op == 1 and struct.unpack("=IIII", body)[3]:
+                elif obj == self.keys > 6 and op == 1 and struct.unpack("=IIII", body)[3]:
                     self.seen.append(names.get(struct.unpack("=IIII", body)[2] + 8)); last = self.seen[-2:]
                     if last[-1] == "dead_acute": self.send(6, 1, self.string("´") + struct.pack("=ii", 2, 2))
                     elif last == ["dead_acute", "a"]: self.send(6, 0, self.string("á"))
@@ -213,9 +214,12 @@ time.sleep(2); shot("d-panel")
 click(1098, 181); time.sleep(0.4); click(939, 252); time.sleep(0.8); shot("e-cambios")
 staged = lambda: sp.run(["git", "-C", W + "/r", "diff", "--cached", "--name-only"], capture_output=True, text=True).stdout.strip()
 check("la casilla prepara el archivo", lambda: staged() == "uno")
-click(1050, 715); say("Desde el panel ñ"); combo("ctrl", "Return")
+click(1050, 715); key("-k", "dead_acute"); click(400, 400); click(1050, 715); say("a el panel ñ "); key("-k", "dead_acute"); say("u"); combo("ctrl", "Return")
 log = lambda: sp.run(["git", "-C", W + "/r", "log", "-1", "--format=%s"], capture_output=True, text=True).stdout.strip()
-check("Ctrl+Intro crea el commit", lambda: log() == "Desde el panel ñ"); shot("f-commit")
+check("Ctrl+Intro crea el commit", lambda: log() == "a el panel ñ ú"); shot("f-commit")
+click(1100, 107); time.sleep(0.4); click(1100, 153); time.sleep(0.6); say("men"); key("-k", "dead_acute"); say("u"); key("-k", "Return")
+branch = lambda: sp.run(["git", "-C", W + "/r", "branch", "--show-current"], capture_output=True, text=True).stdout.strip()
+check("tecla muerta en el nombre de una rama", lambda: branch() == "menú"); time.sleep(0.4)
 key("-k", "Escape"); enter("echo x > vuelta"); check("Escape vuelve al terminal", lambda: read("r/vuelta") == "x")
 enter("sleep 60"); time.sleep(0.4); combo("ctrl+shift", "q"); shot("g-cerrar"); check("cerrar con un proceso pide confirmación", lambda: app.poll() is None)
 key("-k", "Return"); check("y al confirmar termina", lambda: app.poll() == 0)
@@ -266,10 +270,25 @@ composed("lo que no combina no se pierde", "x\u0301", "dead_acute", "x")
 composed("al volver el foco se sigue componiendo", "á", "dead_acute", lambda: combo("ctrl+shift", "f"), "Escape", "a")
 composed("cerrar un panel a medio componer no afecta a otro", "a", lambda: combo("ctrl+shift", "o"), lambda: time.sleep(1), "dead_acute", lambda: combo("ctrl+shift", "w"), "a")
 composed("componer quita la selección de la tarjeta", "á\x1bb", lambda: combo("ctrl+shift", "Up"), "dead_acute", "a", "Escape", "b")
+def field(name, want, *steps):
+    """Lo que queda en el buscador, un campo de texto de GTK."""
+    f = f"campo{field.n}"; field.n += 1; combo("ctrl+shift", "f"); time.sleep(0.2)
+    for s in steps: s() if callable(s) else say(s) if len(s) == 1 else key("-k", s)
+    combo("ctrl", "a"); combo("ctrl", "c"); key("-k", "Escape"); time.sleep(0.2); paste_to(f); check(name, lambda: read(f) == want)
+field.n = 0
+field("buscador: tecla muerta entre letras", "múa", "m", "dead_acute", "u", "a")
+field("buscador: lo compuesto sustituye a lo seleccionado", "ú", "a", "b", lambda: combo("ctrl", "a"), "dead_acute", "u")
+field("buscador: dos teclas muertas", "ǘ", "dead_acute", "dead_diaeresis", "u")
+field("buscador: Compose", "©", "Multi_key", "o", "c")
+field("buscador: Escape cancela la composición y no lo cierra", "ea", "e", "dead_acute", "Escape", "a")
+field("buscador: Retroceso también, sin borrar lo escrito", "ea", "e", "dead_acute", "BackSpace", "a")
+field("buscador: lo que no combina no se pierde", "x\u0301", "dead_acute", "x")
+field("buscador: Retroceso y flechas, como siempre", "abc", "a", "c", "x", "BackSpace", "Left", "b")
 # sway solo avisa a la app de que hay un método de entrada cuando su ventana recibe el foco: se lo quita y se lo devuelve otra.
 method = InputMethod(); combo("ctrl+shift", "n"); time.sleep(1.5); combo("ctrl", "d"); time.sleep(0.7); check("el método de entrada atiende a la terminal", lambda: method.serial > 0)
 composed("con un método de entrada que no toma las teclas, igual", "á", "dead_acute", "a")
-composed("con un método de entrada, cada tecla una sola vez", "á", method.grab, "dead_acute", "a", method.stop); check("y pasaron por él", lambda: method.seen == ["dead_acute", "a"])
+field("buscador: con un método de entrada, cada tecla una sola vez", "á", method.grab, "dead_acute", "a", method.release)
+composed("con un método de entrada, cada tecla una sola vez", "á", method.grab, "dead_acute", "a", method.stop); check("y pasaron por él", lambda: method.seen == ["dead_acute", "a"] * 2)
 enter("clear"); time.sleep(0.3); enter("echo https://ejemplo.test/uno"); time.sleep(0.4)
 held = sp.Popen(["wtype", "-M", "ctrl", "-s", "900", "-m", "ctrl"]); time.sleep(0.4); click(60, 101); held.wait()
 check("Ctrl+clic abre un enlace de una tarjeta", lambda: read("abierto") == "https://ejemplo.test/uno")

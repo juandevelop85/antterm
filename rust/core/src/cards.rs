@@ -137,6 +137,10 @@ pub(crate) struct Cards {
     reading: Option<usize>,
     /// Esa lectura empezó a mitad de fila. En bash es la columna en la que empieza el prompt.
     reading_mid_row: bool,
+    /// fish avisó de que lo siguiente que lee es un `read` del comando, no un prompt.
+    asking: bool,
+    /// Final de la salida, si no acabó en salto de línea: fish escribe detrás su marca `⏎`.
+    tail: Option<GridPoint>,
     /// El shell usa el pegado entre corchetes en sus prompts.
     brackets: bool,
     /// Tarjeta que se cerró al ver el shell parado, por si después llega su código.
@@ -433,9 +437,9 @@ impl Terminal {
 
     // --- Marcas
 
-    /// `A|B|C|D|N|L ; k=clave [; v=1] [; p=texto] [; cmd=texto] [; url=texto] [; e=código] [; l=1] [; m=texto]`.
+    /// `A|B|C|D|N|L|R ; k=clave [; v=1] [; p=texto] [; cmd=texto] [; url=texto] [; e=código] [; l=1] [; m=texto]`.
     /// `v=1`: el shell no sabe si ese es el comando ejecutado. `p`: prompt de continuación. `l=1`: PROMPT_COMMAND pudo
-    /// escribir algo justo antes. `m`: lo que zsh escribe tras una salida sin salto final. `dropped`: a la marca le
+    /// escribir algo justo antes, o el prompt ya está en una fila nueva. `R`: el comando va a leer como un prompt. `m`: lo que zsh escribe tras una salida sin salto final. `dropped`: a la marca le
     /// faltan controles.
     pub(crate) fn shell_mark(&mut self, arg: &str, dropped: bool) {
         let (kind, mut rest) = arg.split_once(';').unwrap_or((arg, ""));
@@ -467,6 +471,9 @@ impl Terminal {
         }
         match kind {
             "A" => {
+                if let Some(p) = self.cards.tail.take() {
+                    self.hide_tail_mark(p)
+                }
                 let clean = self.cards.clean_row.take() == Some(self.screen_top() + self.cur.y);
                 if std::mem::take(&mut self.cards.fresh_line) && !clean && (self.cur.x > 0 || self.cur.pending_wrap) {
                     // La salida no acabó en salto de línea: su última fila no es del prompt.
@@ -507,7 +514,12 @@ impl Terminal {
                 }
             }
             // El prompt salió sin marcas: lo escrito en él no es de la tarjeta anterior.
-            "L" => self.end_current(true),
+            "L" => match self.cards.list.back_mut() {
+                // En fish, el principio sí las llevaba.
+                Some(c) if c.state == Writing => (c.state, c.input) = (Loose, None),
+                _ => self.end_current(true),
+            },
+            "R" => self.cards.asking = true,
             _ => {}
         }
         self.cards.update_guard()
@@ -605,6 +617,7 @@ impl Terminal {
             return self.cards.put(c, self.cols);
         }
         c.state = Running;
+        self.cards.asking = false;
         (self.cards.brackets, self.cards.reading, self.cards.reading_mid_row) = (self.cards.stopped.is_some(), None, false);
         let text = command.as_ref().and_then(|s| s.as_deref());
         let found = if verify { text.and_then(|s| self.verified_input(&c, s, ps2)) } else { self.moved_input(&c, text) };
@@ -638,7 +651,7 @@ impl Terminal {
     }
     /// Lo contrario: empieza a leer el shell, o un programa.
     pub(crate) fn input_started(&mut self) {
-        if !self.is_alt && self.is_running() {
+        if !self.is_alt && self.is_running() && !std::mem::take(&mut self.cards.asking) {
             self.cards.reading = Some(self.screen_top() + self.cur.y);
             self.cards.reading_mid_row = self.cur.x > 0 || self.cur.pending_wrap
         }
@@ -689,6 +702,7 @@ impl Terminal {
         }
         let y = self.screen_top() + self.cur.y;
         self.cards.clean_row = (self.cur.x == 0).then_some(y);
+        self.cards.tail = Some(self.cursor_point()).filter(|p| p.col > 0 && self.is_running());
         let Some(c) = self.cards.list.back_mut() else { return };
         if c.state == Writing {
             self.cards.ended = self.cards.stopped.filter(|_| late).or(Some(y))
@@ -736,6 +750,19 @@ impl Terminal {
         if let (Some(x), None) = (places.next(), places.next()) {
             let row = self.main_line_mut(below - 1 - self.history.dropped);
             row.cells[x..(x + width).min(cols)].iter_mut().for_each(|c| c.flags |= EOL_MARK)
+        }
+    }
+
+    /// Tras una salida que acaba en `p`, a mitad de fila, fish escribe `⏎` y espacios hasta pasar a la fila siguiente.
+    fn hide_tail_mark(&mut self, p: GridPoint) {
+        if p.line < self.history.dropped || p.line + 1 != self.screen_top() + self.cur.y {
+            return;
+        }
+        let row = self.main_line_mut(p.line - self.history.dropped);
+        if let Some([mark, rest @ ..]) = row.cells.get_mut(p.col..).filter(|_| row.wrapped) {
+            if mark.cp == '⏎' as u32 && rest.iter().all(|c| c.cp == 32) {
+                mark.flags |= EOL_MARK
+            }
         }
     }
 

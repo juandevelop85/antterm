@@ -430,8 +430,10 @@ async fn running(t: &Test, v: &TerminalView) {
     v.mouse_up(NONE);
     t.check("al soltar fuera un botón que tenía un programa, se quitan los de la tarjeta", held && !v.has_hand());
     feed(v, "\x1b[?1000l");
+    // Los dos avisos del ratón llegan a bash. Si Ctrl+C lo pilla a mitad de uno, el resto se queda en el prompt siguiente.
+    t.until("bash termina de leer el ratón", || prompt(v).split_once('#').is_some_and(|(_, at)| at.trim_end().chars().count() == 2)).await;
     v.send_text("\x03");
-    pause(Duration::from_millis(200)).await;
+    t.until("y Ctrl+C lo borra", || prompt(v).trim_end().ends_with('$')).await;
 
     // Al cerrar un panel con algo en marcha no queda nada pendiente.
     t.app.perform("new_split:right");

@@ -472,7 +472,7 @@ fn entrada_aleatoria() {
         (x >> 8) as usize % n
     };
     let pieces = [
-        "<A>", "<B>", "<C:ls>", "<C:abc abc>", "\r\n<C>", "<D:0>", "<D:1>", "<A>$ <B>", "<A>$ <B>abc abc      hora\r\n<C:abc abc>", "<A>$ <B>ls\x1b[9Ghora y mas\r\n<C:ls>1\r\n2", "\r\n<C:ls>", "\r\n<D:0><A>dir\r\n$ <B>", "ls", "abc abc", "日",
+        "<A>", "<B>", "<C:ls>", "<C:abc abc>", "\r\n<C>", "<D:0>", "<D:1>", "<L>", "<R>", "sin<D:0>⏎            ", "<A>$ <B>", "<A>$ <B>abc abc      hora\r\n<C:abc abc>", "<A>$ <B>ls\x1b[9Ghora y mas\r\n<C:ls>1\r\n2", "\r\n<C:ls>", "\r\n<D:0><A>dir\r\n$ <B>", "ls", "abc abc", "日",
         "\u{301}", "\r\n", "\n", "\r", "0123456789", "\x1b[H", "\x1b[2J", "\x1b[3J", "\x1b[J", "\x1b[1J", "\x1b[K", "\x1b[A", "\x1b[3B", "\x1b[2L",
         "\x1b[2M", "\x1b[2S", "\x1b[T", "\x1bM", "\x1b[1;2r", "\x1b[2;4r", "\x1b[r", "\x1b7", "\x1b8", "\x1b[?1049h", "\x1b[?1049l", "\x1b[?1049l",
         "\x1b[?69h\x1b[2;4s", "\x1b[?69l", "\x1b[2;2H", "\x1b[4;1H", "\x1b[P", "\x1b[@", "\x1b#8", "\x1bc", "\x1b[41m", "\x1b[m",
@@ -530,6 +530,46 @@ fn marca_de_zsh() {
     let t = term(80, 6, &format!("<A>$ <B>x\r\n<C:x> {}<A>$ <B>", zsh_end(80, "%")));
     let id = t.cards().next().unwrap().id;
     assert!(out(&t).is_none() && t.card_header(id, true, Instant::now()).unwrap().buttons.iter().all(|b| b.enabled == (b.action != CopyOutput)));
+}
+
+/// fish avisa del final y después escribe `⏎`, espacios hasta la fila siguiente y el prompt.
+#[test]
+fn marca_de_fish() {
+    let out = |s: &str| {
+        let t = term(10, 6, &format!("<A>$ <B>x\r\n<C:x>{s}<A>$ <B>"));
+        let id = t.cards().next().unwrap().id;
+        t.card_text(id, CardAction::CopyOutput)
+    };
+    let end = "<D:0>⏎         \r⏎ \r\x1b[K";
+    for text in ["sin", "a\r\nb", "123456789", "0123456789", "0123456789ab", "x⏎", "日本"] {
+        assert_eq!(out(&format!("{text}{end}")), Some(text.replace('\r', "")), "{text}")
+    }
+    assert_eq!(out(&format!("hola\r\n{end}")).as_deref(), Some("hola"));
+    assert_eq!(out(end), None);
+    // Si no es justo eso, se deja.
+    assert_eq!(out("sin<D:0>⏎  mas   \r\n").as_deref(), Some("sin⏎  mas"));
+    assert_eq!(out("sin<D:0>⏎\r\n").as_deref(), Some("sin⏎"))
+}
+/// `R`: lo que lee ahora es el propio comando, y no hay que cerrar su tarjeta. Solo vale para esa lectura.
+#[test]
+fn comando_que_lee_como_un_prompt() {
+    let mut t = term(20, 8, "<A>$ <B>\x1b[?2004hx\r\n\x1b[?2004l<C:x><R>dime \x1b[?2004h");
+    assert!(!t.shell_idle() && last(&t).state == Running);
+    marks(&mut t, "si\r\n\x1b[?2004l> \x1b[?2004h");
+    assert!(t.shell_idle())
+}
+/// `L` en un prompt que empezó con marcas: se queda entero y sin tarjeta.
+#[test]
+fn prompt_que_pierde_las_marcas() {
+    for start in ["<A>otro> ", "<A>otro> <B>"] {
+        let mut t = term(20, 8, &format!("<A>$ <B>x\r\n<C:x>1\r\n<D:0>{start}"));
+        marks(&mut t, "y\r\n<L>2\r\n");
+        check(&t);
+        assert_eq!(states(&t), [Done, Loose]);
+        assert!(visible(&t).iter().any(|l| l.starts_with("otro> y")));
+        marks(&mut t, "<A>$ <B>z\r\n<C:z>");
+        assert_eq!(states(&t), [Done, Loose, Running])
+    }
 }
 
 // --- Cabecera, textos y acciones

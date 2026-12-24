@@ -44,6 +44,45 @@ La firma es ad hoc: sirve para este Mac, no para distribuir la app. Los scripts 
 - **Historial:** 10 000 líneas por defecto, recomposición al cambiar el ancho y búsqueda.
 - **Interfaz:** ventanas, pestañas nativas, divisiones anidadas y redimensionables, ampliar panel, arrastrar archivos, copiar/pegar, selección por palabra, línea o rectángulo (⌥).
 
+### Tarjetas de comandos
+
+Cada comando y su salida forman una tarjeta. Al ejecutarlo, el prompt deja paso a una cabecera con la carpeta, la rama de Git, cómo terminó y cuánto tardó. Los que fallan llevan el borde rojo y el texto «Error N». Se sigue escribiendo en el prompt de tu shell, con tu tema, tu autocompletado, tu historial y tus plugins.
+
+- **Con el ratón:** al pasar por una tarjeta aparecen «Copiar comando», «Copiar salida» y «Repetir». El menú contextual ofrece lo mismo y «Copiar todo».
+- **Con el teclado:** ⌘↑ y ⌘↓ seleccionan la tarjeta anterior o la siguiente, y ⌘C copia su salida. Escape, o escribir, quita la selección.
+- **Repetir** solo escribe el comando; tú pulsas Intro. Está disponible con el prompt vacío y sin nada en marcha.
+
+Para volver a la vista clásica, `command-cards = false`. Los paneles abiertos cambian al recargar la configuración; los que se abrieron sin tarjetas siguen sin ellas aunque las actives después.
+
+| Shell | Tarjetas | Probado con |
+|---|---|---|
+| zsh | Sí | 5.9 en macOS, con oh-my-zsh (agnoster y robbyrussell), y 5.9 de Debian |
+| bash 4.4 o posterior | Sí | 5.2 en Linux |
+| fish 4 | Sí | 4.0.2 en Linux |
+| `/bin/bash` de macOS (3.2), fish anterior a la 4 y los demás | No: vista clásica | |
+
+antTerm no modifica tus archivos. Guarda un script propio en su carpeta de caché y arranca con él el shell, que carga tu configuración como siempre: zsh con `ZDOTDIR`, bash con `--posix` y `ENV`, y fish con `--init-command`. Los programas que ejecutes no ven esos ajustes. También hay vista clásica si pones `command` en la configuración o abres un programa concreto.
+
+**Lo que conviene saber**
+
+- SSH, tmux o un shell abierto dentro de otro son una sola tarjeta hasta que terminan.
+- `exec zsh` (o `bash`, o `fish`) deja ese panel sin tarjetas. Para volver a cargar tu configuración, usa `source` con su archivo o abre otro panel.
+- No se han probado Powerlevel10k, Starship, direnv, zoxide ni atuin. Con un tema que rehaga el prompt a su manera, algún comando puede ir sin tarjeta o verse todo en la vista clásica.
+- «Copiar salida» se desactiva si puede faltar parte de ella. «Repetir», si no se sabe con certeza qué se ejecutó; en bash pasa, por ejemplo, con tabuladores dentro del comando.
+- Una línea cancelada con Ctrl+C se oculta, salvo si ocupaba varias líneas.
+- Si buscar la rama se queda bloqueado, por ejemplo en un disco de red, las tarjetas siguientes de ese panel no la muestran.
+
+En bash, además:
+
+- Si tus archivos de inicio ponen una trampa `DEBUG`, se usa la vista clásica. Algunas herramientas la instalan sin avisar.
+- Con `PROMPT_COMMAND`, lo que este escribe cuenta como salida del comando anterior, y su tiempo, como duración. Si un comando termina sin salto de línea (`printf`, `curl`), su salida no se puede copiar y el siguiente va sin tarjeta.
+- Lo de antTerm va al final de `PROMPT_COMMAND`. Si tu configuración comprueba la variable entera, o cómo acaba, antes de añadir algo, lo añadirá otra vez al recargarla.
+- Recargar unos archivos que cambian `PS1` y `PROMPT_COMMAND` deja un comando sin tarjeta, o la vista clásica si la variable está exportada o hay una trampa `DEBUG`.
+- `read -e` cierra su tarjeta antes de tiempo, y en zsh lo hace `vared`. Con `shopt -u promptvars` se ve texto de antTerm en el prompt.
+- Si desactivas el pegado delimitado (`enable-bracketed-paste off`) pueden fallar casos raros: una salida a la que le falta la última línea sin que se avise, o una tarjeta que sigue en marcha tras recargar la configuración.
+
+En fish, un comando suspendido con Ctrl+Z figura como terminado, porque fish no lo trata como un error.
+
 ### Panel Git
 
 Al entrar con `cd` en un repositorio aparece un panel a la derecha (si la ventana mide al menos 700 puntos). ⌘⌥G lo muestra u oculta; el divisor se puede arrastrar. Se actualiza solo cuando cambian los archivos, también si usas `git` en el terminal.
@@ -69,6 +108,7 @@ Fetch, pull, push y la creación de PR solo ocurren si los pides. La única cons
 | Copiar / pegar / seleccionar todo | ⌘C / ⌘V / ⌘A |
 | Mostrar u ocultar el panel Git | ⌘⌥G |
 | Buscar; más antiguo / más reciente | ⌘F; ⌘G / ⌘⇧G |
+| Tarjeta anterior / siguiente | ⌘↑ / ⌘↓ |
 | Tamaño de letra | ⌘+ / ⌘− / ⌘0 |
 | Limpiar pantalla e historial | ⌘K |
 | Abrir / recargar configuración | ⌘, / ⌘⇧, |
@@ -120,13 +160,13 @@ El panel Git ejecuta el `git` instalado en una cola aparte, sin pasar por un she
 Tools/test.sh
 ```
 
-Primero pasa las 79 pruebas del motor en Rust y después 80 en Swift, que lo recorren entero a través de los envoltorios: secuencias VT, Unicode, historial, entrada, configuración, divisiones, entrada aleatoria y Git (repositorios temporales con remotos en disco). Catorce de las de Swift ejecutan procesos en PTY reales, entre ellos zsh, vim, Neovim, less, top y curses. La de Neovim se omite si no está en `/opt/homebrew/bin`; la de curses necesita `python3`.
+Primero pasa las 205 pruebas del motor en Rust que corresponden a macOS, tarjetas incluidas, y después 86 en Swift, que lo recorren entero a través de los envoltorios: secuencias VT, Unicode, historial, entrada, configuración, divisiones, entrada aleatoria y Git (repositorios temporales con remotos en disco). Catorce de las de Swift ejecutan procesos en PTY reales, entre ellos zsh, vim, Neovim, less, top y curses. La de Neovim se omite si no está en `/opt/homebrew/bin`; la de curses necesita `python3`.
 
 ```bash
 build/antTerm.app/Contents/MacOS/antTerm --smoke-test /tmp/ant-humo
 ```
 
-La prueba de humo abre la app real durante unos segundos y hace 52 comprobaciones con eventos de teclado y ratón: comandos, Ctrl+C, copiar/pegar, búsqueda, vim, redimensionado, divisiones, pestañas y panel Git. La parte de PR usa un `gh` simulado; no se ha creado ninguna PR real. Guarda capturas del render y usa un portapapeles privado. Los eventos son sintéticos: no sustituye a usarla a mano, sobre todo con IME, varios monitores o pantalla completa.
+La prueba de humo abre la app real durante unos segundos y hace 223 comprobaciones con eventos de teclado y ratón: comandos, tarjetas, Ctrl+C, copiar/pegar, búsqueda, vim, redimensionado, divisiones, pestañas y panel Git. La parte de PR usa un `gh` simulado; no se ha creado ninguna PR real. Guarda capturas del render y usa un portapapeles privado. Los eventos son sintéticos: no sustituye a usarla a mano, sobre todo con IME, varios monitores o pantalla completa.
 
 Última medición de referencia (M3 Pro, 110×34): `seq 1 400000` en 0,5 s y 0,014 ms para preparar un fotograma, igual que con el motor anterior. No se ha comparado con Ghostty.
 
@@ -136,7 +176,8 @@ Ghostty es mucho más maduro, completo y probado. antTerm no tiene:
 
 - ligaduras ni shaping de texto complejo (árabe, índicos) o bidireccional;
 - imágenes (Kitty, Sixel, iTerm2);
-- integración con el shell: saltar entre prompts, `sudo`/`ssh`, cursor en el prompt. Al cambiar el ancho, un prompt largo puede dejar restos;
+- integración con `sudo` y `ssh`, ni mover el cursor del prompt con un clic. Al cambiar el ancho, un prompt largo puede dejar restos;
+- plegar tarjetas, avisar cuando acaba un comando largo ni guardarlas al cerrar;
 - terminfo propio (usa `TERM=xterm-256color`), terminal rápida desplegable, paleta de comandos, inspector, AppleScript, notificaciones de escritorio, entrada segura de teclado ni restauración de sesiones;
 - catálogo de temas (solo hay tres), desenfoque de fondo, actualizaciones ni notarización;
 - versión para Windows.
@@ -154,7 +195,7 @@ Además:
 
 ## antTerm en Linux
 
-Una app GTK 4 sobre el mismo motor: mismas funciones, mismo panel Git y el mismo formato de configuración.
+Una app GTK 4 sobre el mismo motor: mismas funciones, con las [tarjetas de comandos](#tarjetas-de-comandos), mismo panel Git y el mismo formato de configuración.
 
 ### Compilar e instalar
 
@@ -205,6 +246,7 @@ El nombre `antterm` debe figurar también en los argumentos de `outputs`. Con un
 | Copiar / pegar / seleccionar todo | Ctrl+Mayús+C / Ctrl+Mayús+V / Ctrl+Mayús+A |
 | Mostrar u ocultar el panel Git | Ctrl+Mayús+G |
 | Buscar | Ctrl+Mayús+F |
+| Tarjeta anterior / siguiente | Ctrl+Mayús+↑ / Ctrl+Mayús+↓ |
 | Tamaño de letra | Ctrl++ / Ctrl+− / Ctrl+0 |
 | Limpiar pantalla e historial | Ctrl+Mayús+K |
 | Pantalla completa | F11 |
@@ -232,9 +274,9 @@ Tools/test-linux.sh
 
 Necesita Podman. La primera vez crea una imagen a partir de `rust:slim` con paquetes de Debian ([linux/Containerfile](linux/Containerfile)). Ejecuta tres grupos y guarda capturas en `build/pruebas-linux`:
 
-- **Motor:** las mismas 79 pruebas que en macOS. La de Neovim se omite si no está instalado, como en ese contenedor.
-- **App por dentro:** 361 comprobaciones, a escala 1 y 1,25, de terminal y desplazamiento (con y sin tarjetas), tarjetas de comandos, pestañas, divisiones y panel Git, con repositorios temporales y un `gh` simulado.
-- **Teclado y ratón:** 88 comprobaciones con un teclado, un ratón, un trackpad y un método de entrada virtuales en un escritorio Wayland (sway) sin pantalla.
+- **Motor:** 216 pruebas con bash, y después las de integración con el shell otra vez con zsh (29) y con fish (30). La de Neovim se omite si no está instalado, como en ese contenedor.
+- **App por dentro:** 363 comprobaciones, a escala 1 y 1,25, de terminal y desplazamiento (con y sin tarjetas), tarjetas de comandos, pestañas, divisiones y panel Git, con repositorios temporales y un `gh` simulado.
+- **Teclado y ratón:** 98 comprobaciones con un teclado, un ratón, un trackpad y un método de entrada virtuales en un escritorio Wayland (sway) sin pantalla.
 
 Para construir el paquete Nix en un contenedor y pasar los dos últimos grupos con el resultado (capturas en `build/pruebas-nix`):
 
