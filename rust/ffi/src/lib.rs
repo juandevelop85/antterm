@@ -394,6 +394,10 @@ pub extern "C" fn ant_term_card_text(t: &Terminal, id: u32, action: u8) -> AntBu
 pub extern "C" fn ant_term_can_repeat(t: &Terminal, id: u32) -> bool {
     t.can_repeat(id)
 }
+#[no_mangle]
+pub extern "C" fn ant_term_cards_active(t: &Terminal) -> bool {
+    t.cards_active()
+}
 /// `from` y el resultado: -1 es «ninguna».
 #[no_mangle]
 pub extern "C" fn ant_term_step_card(t: &Terminal, from: i64, delta: isize) -> i64 {

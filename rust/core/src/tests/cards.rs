@@ -615,6 +615,22 @@ fn prompt_de_fish_que_cambia() {
         assert_eq!((visible(&t).join("|").as_str(), last(&t).command.as_deref()), ("ls|a|pwd|/", Some("pwd")), "{next:?}");
         check(&t)
     }
+    // Se acorta con algo ya escrito, y el cursor queda justo donde empezaba lo escrito con el largo.
+    for (long, short) in [("(main) $ ", "$ "), ("dir\r\n(main) $ ", "dir\r\n$ "), ("dir\r\n(main) $ ", "$ ")] {
+        let up = if long.contains('\n') { "\r\x1b[A\x1b[J" } else { "\r\x1b[K" };
+        let mut t = term(30, 10, &format!("{ls}{}", fish(long)));
+        let id = t.cards().next().unwrap().id;
+        assert!(t.can_repeat(id));
+        marks(&mut t, &format!("{up}{FISH_A}{short}echo ho"));
+        assert!(!t.can_repeat(id), "{long:?} {short:?}");
+        marks(&mut t, &format!("{}{FISH_A}{long}", up.replace("\x1b[A", if short.contains('\n') { "\x1b[A" } else { "" })));
+        assert!(t.can_repeat(id), "{long:?} {short:?} {}", t.screen_text());
+        check(&t)
+    }
+    // Si solo cambia por encima de donde se escribe, se puede repetir.
+    let mut t = term(30, 10, &format!("{ls}{}", fish("rama\r\n$ ")));
+    marks(&mut t, &format!("\r\x1b[A\x1b[J{FISH_A}ra\r\n$ "));
+    assert!(t.can_repeat(t.cards().next().unwrap().id));
     // El primero de todos ya tenía algo escrito.
     let t = term(30, 10, &format!("<P:w=1>\r{FISH_A}$ ls\x1b[?2004h\r\n<C:ls>a\r\n"));
     assert_eq!(visible(&t), ["ls", "a"]);
@@ -964,10 +980,8 @@ fn repetir_solo_con_prompt_vacio() {
 #[test]
 fn repetir_varias_lineas_exige_pegado_delimitado() {
     let repeat = |cmd: &str, paste: bool| {
-        let mut t = term(20, 9, &format!("<A>$ <B>\r\n<C:{cmd}>x\r\n<D:0><A>$ <B>"));
-        if paste {
-            t.feed(b"\x1b[?2004h")
-        }
+        let (on, off) = if paste { ("\x1b[?2004h", "\x1b[?2004l") } else { ("", "") };
+        let t = term(20, 9, &format!("<A>$ <B>{on}\r\n{off}<C:{cmd}>x\r\n<D:0><A>$ <B>{on}"));
         let id = t.cards().next().unwrap().id;
         t.can_repeat(id)
     };
@@ -976,39 +990,34 @@ fn repetir_varias_lineas_exige_pegado_delimitado() {
     }
     // Al pegar se quitan estos controles: se escribiría otro comando.
     assert!(!repeat("a$'\\e'b", false) && !repeat("a$'\\e'b", true));
-    assert!(repeat("ls", false) && repeat("ls", true))
+    assert!(repeat("ls", false) && repeat("ls", true));
+    // Un programa que murió lo dejó activado, pero este shell no lo usa en sus prompts: ejecutaría cada línea.
+    let t = term(40, 9, "<A>$ <B>a\r\n<C:$'a\\nb'>x\x1b[?2004h\r\n<D:137><A>$ <B>");
+    let id = t.cards().next().unwrap().id;
+    assert!(t.modes.bracketed_paste && !t.can_repeat(id) && t.card_text(id, CardAction::CopyCommand).is_some());
+    // Y a este se lo apagaron.
+    let mut t = term(40, 9, "<A>$ <B>\x1b[?2004ha\r\n\x1b[?2004l<C:$'a\\nb'>x\r\n<D:0><A>$ <B>");
+    let id = t.cards().next().unwrap().id;
+    assert!(!t.can_repeat(id));
+    marks(&mut t, "\x1b[?2004h");
+    assert!(t.can_repeat(id))
 }
+/// Lo que se ve pudo escribirlo otro programa: sin el texto del shell no hay comando, y lo demás sigue igual.
 #[test]
-fn comando_leido_de_la_pantalla() {
-    let read = |s: &str| last(&term(20, 9, s)).command.clone();
-    assert_eq!(read("<A>$ <B>ls  -l \r\n<C>x").as_deref(), Some("ls  -l"));
-    assert_eq!(read("<A>$ <B>echo 0123456789 日本 abc\r\n<C>x").as_deref(), Some("echo 0123456789 日本 abc"));
-    // La parte derecha se distingue por el hueco sin escribir y por llegar al borde.
-    assert_eq!(read("<A>$ <B>\x1b[1;16Hhora\x1b[1;3Hls\r\n<C>x").as_deref(), Some("ls"));
-    assert_eq!(read("<A>$ <B>\x1b[1;17Hhora\r\n<C>x"), None);
-    // En la duda, desconocido.
-    assert_eq!(read("<A>$ <B>\x1b[1;10Hhora\x1b[1;3Hls\r\n<C>x"), None);
-    assert_eq!(read("<A>$ <B>ls           hora\r\n<C>x"), None);
-    assert_eq!(read("<A>$ <B>for x\r\n> do\r\n<C>x"), None);
-    assert_eq!(read("<A>$ <B>!!\r\nls\r\n<C>x"), None);
-    assert_eq!(read("<A>$ <B>\r\n<C>x"), None);
-    assert_eq!(read("<A>$ <B>ls\x1b[H\x1b[2J\r\n<C>x"), None);
-    // Pudo ser un tabulador: sin escribir, escrito como espacios, mezclado con ellos o de una sola columna.
-    for s in ["echo a\tbcd", "echo a\tbcdefghijk", "a\tb\x1b[1;16Hhora", "a     bcd", "a      bcd", "abcde fg", "abc\t  \tde"] {
-        assert_eq!(read(&format!("<A>$ <B>{s}\r\n<C>x")), None, "{s:?}");
+fn comando_desconocido() {
+    use CardAction::*;
+    for c in ["C", "C;v=1", "C;v=1;p=> ;cmd=pwd", "C;v=1;cmd=''"] {
+        let mut t = term(60, 9, "<A>$ <B>ls -l\r\n");
+        t.feed(format!("\x1b]133;{};k=clave{}\x07", &c[..1], &c[1..]).as_bytes());
+        marks(&mut t, "uno\r\n<D:0><A>$ <B>");
+        let id = t.cards().next().unwrap().id;
+        assert_eq!((states(&t), visible(&t)), (vec![Done, Writing], vec!["ls -l".into(), "uno".into(), "$".into()]), "{c}");
+        assert_eq!([CopyCommand, Repeat, CopyOutput, CopyAll].map(|a| t.card_text(id, a)), [None, None, Some("uno".into()), Some("uno".into())], "{c}");
+        assert!(!t.can_repeat(id));
+        let on = t.card_header(id, true, Instant::now()).unwrap().buttons.iter().map(|b| (b.action, b.enabled)).collect::<Vec<_>>();
+        assert_eq!(on, [(CopyCommand, false), (CopyOutput, true), (Repeat, false)], "{c}");
+        check(&t)
     }
-    assert_eq!(read("<A>$ <B>a bc d\r\n<C>x").as_deref(), Some("a bc d"));
-    // Controles y bytes que el shell enseña de otra forma, y un espacio final que cambia el comando.
-    let raw = |s: &str| {
-        let mut t = term(20, 9, "<A>$ <B>");
-        t.feed(s.as_bytes());
-        marks(&mut t, "\r\n<C>x");
-        last(&t).command.clone()
-    };
-    for s in ["echo ^[[31m", "a^?", "a^@b", "a<00e9>", "a\u{FFFD}", "echo a\\ "] {
-        assert_eq!(raw(s), None, "{s:?}");
-    }
-    assert_eq!(raw("a^b <c>").as_deref(), Some("a^b <c>"))
 }
 #[test]
 fn comando_que_no_se_puede_reproducir() {
@@ -1023,29 +1032,34 @@ fn comando_que_no_se_puede_reproducir() {
     }
     assert_eq!(command("cmd=rm\\ é".as_bytes()).as_deref(), Some("rm é"))
 }
-/// Con `v=1` el comando puede no ser el que se ejecutó: solo vale si es lo que se ve.
+/// Con `v=1` el comando puede no ser el que se ejecutó: solo vale si es lo que se ve. Si no, queda desconocido.
 #[test]
 fn comando_por_verificar() {
     let read = |screen: &str, field: &str| {
-        let mut t = term(20, 9, &format!("<A>$ <B>{screen}\r\n"));
-        t.feed(format!("\x1b]133;C;k=clave;v=1;p=> ;{field}\x07").as_bytes());
+        let mut t = term(20, 9, "<A>$ <B>");
+        t.feed(format!("{screen}\r\n\x1b]133;C;k=clave;v=1;p=> ;{field}\x07").as_bytes());
         assert_eq!(last(&t).state, Running);
         last(&t).command.clone()
     };
-    // Leídos de la pantalla serían dudosos: un hueco que pudo ser un tabulador y un texto que llega al borde.
     for (s, field) in [("abcde fg", "cmd=abcde\\ fg"), ("echo 0123 56  89 1234", "cmd='echo 0123 56  89 1234'"), ("echo  7890123 567", "cmd='echo  7890123 567'")] {
         assert_eq!(read(s, field).as_deref(), Some(s));
         assert_eq!(read(s, "cmd=otro"), None, "{s}");
     }
-    // Si no coincide, se lee de la pantalla con las reglas de siempre.
-    assert_eq!(read("ls", "cmd=pwd").as_deref(), Some("ls"));
-    assert_eq!(read("ls -l", "cmd=ls").as_deref(), Some("ls -l"));
-    assert_eq!(read("ls", "cmd=ls\\ -l").as_deref(), Some("ls"));
-    assert_eq!(read(" ls", "cmd=ls").as_deref(), Some(" ls"));
-    assert_eq!(read("ls     # x", "cmd=ls"), None);
+    for (s, field) in [("ls", "cmd=pwd"), ("ls -l", "cmd=ls"), ("ls", "cmd=ls\\ -l"), (" ls", "cmd=ls"), ("ls     # x", "cmd=ls"), ("for x\r\n> do", "cmd=for\\ x")] {
+        assert_eq!(read(s, field), None, "{s:?} {field}")
+    }
     assert_eq!(read("ls\x1b[1;17Hhora", "cmd=ls").as_deref(), Some("ls"));
-    assert_eq!(read("for x\r\n> do", "cmd=for\\ x"), None);
-    assert_eq!(read("a\tb", "cmd=$'a\\tb'"), None);
+    // Un proceso en segundo plano escribió encima, antes de Intro.
+    assert_eq!(read("ls /dev\x1b7\r\x1b[2Cecho FALSO\x1b[K\x1b8", "cmd=ls\\ /dev"), None);
+    // Un tabulador se ve como 1 a 8 espacios, según lo que ocupe el prompt.
+    for s in ["a b", "a        b"] {
+        assert_eq!(read(s, "cmd=$'a\\tb'").as_deref(), Some("a\tb"), "{s}")
+    }
+    assert_eq!(read("      ls", "cmd=$'\\tls'").as_deref(), Some("\tls"));
+    assert_eq!(read("for x\r\n>    do ls\r\n> done", "cmd=$'for x; \\tdo ls; done'").as_deref(), Some("for x; \tdo ls; done"));
+    for (s, field) in [("ab", "$'a\\tb'"), ("a         b", "$'a\\tb'"), ("a b", "$'a\\t b'"), ("a   b", "'a b'"), ("ls", "$'\\tls'"), ("a   c", "$'a\\tb'")] {
+        assert_eq!(read(s, &format!("cmd={field}")), None, "{s:?} {field}")
+    }
     // Varias líneas: el historial las une, y cada una lleva delante el prompt de continuación.
     assert_eq!(read("for x\r\n> do ls\r\n> done", "cmd='for x; do ls; done'").as_deref(), Some("for x; do ls; done"));
     assert_eq!(read("a \\\r\n> b", "cmd='a b'").as_deref(), Some("a b"));
@@ -1057,7 +1071,12 @@ fn comando_por_verificar() {
     assert_eq!(read("!!\r\nls -l", "cmd=ls\\ -l").as_deref(), Some("ls -l"));
     assert_eq!(read("!!\r\nls -l", "cmd=ls"), None);
     assert_eq!(read(" x\r\nls", "cmd=ls"), None);
-    assert_eq!(read("a^[b", "cmd=a^[b"), None)
+    // Controles y bytes que el shell enseña de otra forma, y una barra final a la que le falta su espacio.
+    for s in ["echo ^[[31m", "a^?", "a^@b", "a^[b", "a<00e9>", "a\u{FFFD}", "echo a\\"] {
+        assert_eq!(read(s, &format!("cmd='{s}'")), None, "{s:?}");
+    }
+    assert_eq!(read("echo a\\ ", "cmd='echo a\\ '").as_deref(), Some("echo a\\ "));
+    assert_eq!(read("a^b <c>", "cmd='a^b <c>'").as_deref(), Some("a^b <c>"))
 }
 /// Varias órdenes pegadas se ejecutan sin prompt en medio: la tarjeta no es de ninguna de ellas.
 #[test]
@@ -1074,6 +1093,15 @@ fn comando_redibujado_mas_cercano() {
     let t = term(20, 9, "<A>ls\r\nlargo> <B>ls\r\x1b[K> ls\r\n<C:ls>");
     assert_eq!(visible(&t), ["ls"]);
     assert_eq!(last(&t).input, Some(GridPoint::new(1, 2)))
+}
+/// Un proceso en segundo plano escribió mucho desde el prompt: el comando solo se busca cerca del cursor.
+#[test]
+fn comando_redibujado_lejos() {
+    for (rows, col) in [(5, 2), (200, 7)] {
+        let t = term_sb(20, 9, 1000, &format!("<A>largo> <B>ls\r\x1b[K> ls\r\n{}<C:ls>", "fondo\r\n".repeat(rows)));
+        assert_eq!((last(&t).input, last(&t).command.as_deref()), (Some(GridPoint::new(0, col)), Some("ls")), "{rows}");
+        check(&t)
+    }
 }
 /// Un tema que acorta el prompt al ejecutar lo redibuja sin marcas: el comando ya no está donde B.
 #[test]

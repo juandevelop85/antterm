@@ -175,18 +175,25 @@ _ant_command() {
 # Lo último del historial puede no ser lo que se ejecutó (repetido, con espacio delante, guardado por partes): el motor
 # lo compara con lo que se ve.
 _ant_fields() {
-  # Sin historial, o si HISTIGNORE salta comandos, puede ser otro que se vea igual.
-  if [[ ! -o history || ${HISTIGNORE-} ]]; then return; fi
+  if [[ ! -o history ]]; then return; fi
   # Si es de solo lectura, no se puede separar la fecha del comando.
   local HISTTIMEFORMAT= || return
-  h=$(builtin history 1)
+  # Con barra, porque dentro de $(…) sí valen los alias.
+  h=$(\builtin history 1)
   # Delante van el número, un espacio (o un asterisco si se editó) y otro espacio.
   h=${h#"${h%%[0-9]*}"}
   h=${h#"${h%%[!0-9]*}"}
   h=${h:2}
   if [[ ! $h ]] || ((${#h} > 100000)); then return; fi
-  ps2=${PS2@P}
-  if [[ $ps2 != *[[:cntrl:]\;]* ]]; then builtin printf ';p=%s' "$ps2"; fi
+  if [[ ${HISTIGNORE-} ]]; then
+    # Lo que bash salta puede verse igual que el anterior, salvo si este no tiene tabuladores y, sin `p`, ocupa una línea.
+    if [[ $h == *$'\t'* ]]; then return; fi
+  else
+    # Lo mismo con lo que empieza por espacio.
+    if [[ ${HISTCONTROL-} == *ignore[sb]* && $h == $'\t'*[!$' \t']*$'\t'* ]]; then return; fi
+    ps2=${PS2@P}
+    if [[ $ps2 != *[[:cntrl:]\;]* ]]; then builtin printf ';p=%s' "$ps2"; fi
+  fi
   builtin printf ';cmd=%q' "$h"
 }
 

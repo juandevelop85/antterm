@@ -7,7 +7,7 @@ os.chdir(os.environ["HOME"])
 W = os.environ["HOME"]
 open(".bash_profile", "w").write("PS1='$ '; echo si > listo\n")
 # Primero, la vista clásica; las tarjetas tienen su parte al final.
-os.makedirs(".config/antterm"); open(".config/antterm/config", "w").write("command-cards = false\n")
+os.makedirs(".config/antterm"); open(".config/antterm/config", "w").write("command-cards = false\nkeybind = f7=next_command\n")
 # Un navegador de mentira: apunta la dirección que le piden abrir.
 os.makedirs(".local/share/applications"); open("navegador", "w").write(f'#!/bin/sh\necho "$1" > {W}/abierto\n'); os.chmod("navegador", 0o755)
 open(".local/share/applications/prueba.desktop", "w").write(f"[Desktop Entry]\nType=Application\nName=Prueba\nExec={W}/navegador %u\nMimeType=x-scheme-handler/https;\n")
@@ -138,6 +138,8 @@ enter("sleep 50; echo st=$? > st"); time.sleep(0.4); combo("ctrl", "c")
 enter("echo vivo > vivo"); check("Ctrl+C interrumpe", lambda: read("vivo") == "vivo" and read("st") == "")
 enter("echo a >> cuenta"); key("-k", "Up", "-k", "Return"); check("flecha arriba repite", lambda: read("cuenta") == "a\na")
 say("echo mal"); combo("ctrl", "u"); enter("echo bien > linea"); check("Ctrl+U borra la línea", lambda: read("linea") == "bien")
+enter("cat -v > teclas"); time.sleep(0.4); combo("ctrl+shift", "Up"); key("-k", "F7"); key("-k", "Return"); combo("ctrl", "d")
+check("sin tarjetas, sus atajos llegan al programa", lambda: read("teclas") == "^[[1;6A^[[18~")
 say("cat tex"); key("-k", "Tab"); enter("> tab"); check("Tab completa y no cambia el foco", lambda: read("tab") == "ñandú €")
 shot("a-teclado")
 
@@ -245,6 +247,8 @@ enter("clear"); time.sleep(0.3); enter("printf 'parte\\n\\e]133;L;k=%s\\a' \"$_a
 click(100, 85, 1, "button3"); time.sleep(0.3); cursor("set", 160, 205); cursor("set", 170, 208); time.sleep(1); shot("m-menu-incompleta")
 click(170, 208); key("-k", "Escape"); time.sleep(0.3); paste_to("nada"); check("sin la salida entera, el menú no la copia", lambda: read("nada") == "echo menu")
 enter("vim -u NONE -i NONE -n otra"); time.sleep(0.5); say("iHola"); key("-k", "Escape"); enter(":wq"); check("vim también con tarjetas", lambda: read("otra") == "Hola")
+enter("printf '\\033[?1049h'; cat -v > teclas2; printf '\\033[?1049l'"); time.sleep(0.4); combo("ctrl+shift", "Up"); combo("ctrl+shift", "Down"); key("-k", "Return"); combo("ctrl", "d")
+check("en la pantalla alternativa también", lambda: read("teclas2") == "^[[1;6A^[[1;6B")
 enter("clear; seq 1000 1299"); time.sleep(0.6); cursor("set", 600, 700); pointer.touch(*[-20] * 12); time.sleep(1.5); check("el trackpad desplaza las tarjetas", lambda: not at_end()); shot("n-lejos")
 key("-k", "dead_acute"); check("empezar a componer vuelve al final, con tarjetas", at_end); key("-k", "Escape"); pointer.touch(*[-20] * 12); time.sleep(1.5)
 pointer.touch(*[40] * 16); time.sleep(0.3); check("y vuelve al final", at_end)

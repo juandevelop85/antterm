@@ -428,6 +428,16 @@ final class SmokeTest {
         let f = layout().frames.first { $0.card == cut }
         check("cabecera cortada arriba", f?.header.map { $0 < 0 } == true && (pad.x..<pad.x + 20 * v.renderer.font.cellW).allSatisfy { pixel($0, pad.y - 1) == v.backgroundColor })
         shot("17-tarjetas-cortada"); app.perform("scroll_to_bottom")
+        // Con un botón pulsado, la vista tampoco vuelve al final tras un roce.
+        run("stty size"); wait("tarjeta corta tras la larga") { layout().frames.last?.state == .writing && done().last.map { c in v.session.withTerminal { $0.cardText(c.card, .copyCommand) } } == "stty size" }
+        wheel(2, precise: true, .moved)
+        if let card = done().last, let b = buttons(card.card).first, let y = card.header {
+            let still = layout().rows.first
+            mouse(.mouseMoved, col: b.from + 1, y: y + ch / 2); wheel(0, precise: true, .ended); mouse(.leftMouseDown, b.from + 1, 0, shift: y); pump(0.5)
+            let held = layout().rows.first == still
+            mouse(.leftMouseUp, 1, 0, shift: y + 3 * ch); pump(NSEvent.doubleClickInterval + 0.2)
+            check("la vista espera al botón de una tarjeta", held && v.session.withTerminal { $0.atBottom })
+        } else { check("botón de la tarjeta corta", false) }
         // Con historial y poco texto, el cursor no está donde diría su fila.
         run("print -n '\\e[H\\e[2J'; echo poco"); wait("pantalla borrada con historial") { layout().frames.last?.state == .writing && v.session.withTerminal { $0.cursorY < 5 && $0.scrollbackCount > 100 } }
         let place = v.firstRect(forCharacterRange: NSRange(), actualRange: nil)
@@ -443,7 +453,10 @@ final class SmokeTest {
 
         // Pantalla alternativa
         run("vim -u NONE -i NONE -n /etc/zshrc"); wait("vim ocupa todo") { v.session.withTerminal { $0.isAlt } && layout().frames.isEmpty && layout().rows.count == 28 }
-        pump(0.3); run(":q!"); wait("al salir vuelven las tarjetas") { layout().frames.count == 3 }
+        // ⌘↓ y ⌘↑ mueven el cursor, como sin tarjetas.
+        let vimRow = { v.session.withTerminal { $0.cursorY } }
+        pump(0.3); key("\u{F701}", 125, [.command, .function]); wait("⌘↓ llega a vim") { vimRow() == 1 }; key("\u{F700}", 126, [.command, .function]); wait("⌘↑ llega a vim") { vimRow() == 0 }
+        run(":q!"); wait("al salir vuelven las tarjetas") { layout().frames.count == 3 }
 
         // Aspecto en otras condiciones. El contenido es siempre el mismo.
         func scene() { for (i, s) in ["clear", "stty size", "ls /nada", "print 'una línea\\notra línea'", "(exit 130)"].enumerated() { run(s); ready(i + 1, "escena: \(s)") } }
@@ -488,7 +501,10 @@ final class SmokeTest {
         // Vista clásica al momento, y vuelta.
         app.reload(settings("command-cards = false")); check("vista clásica al recargar con command-cards = false", layout().frames.isEmpty && layout().rows.allSatisfy { $0.from == 0 })
         shot("27-tarjetas-desactivadas")
-        let before = layout().rows; key("\u{F700}", 126, [.command, .function]); check("sin tarjetas ⌘↑ no hace nada", v.selectedCard == nil && layout().rows == before)
+        app.reload(settings("command-cards = false\nkeybind = cmd+j=next_command\nkeybind = f7=next_command")); run("clear; cat -v"); pump(0.4)
+        key("\u{F700}", 126, [.command, .function]); key("j", 38, .command); key("\u{F70A}", 98, .function); key("\r", 36)
+        wait("sin tarjetas, sus atajos llegan al programa") { shows("^[[A^[[18~\n^[[A^[[18~\n") && v.selectedCard == nil }
+        key("\u{4}", 2, .control); pump(0.3)
         app.reload(settings()); check("al activarlas vuelven", !layout().frames.isEmpty)
         app.reload(settings("command-cards = false")); app.perform("new_window"); pump(0.6); run("echo clasica"); wait("panel nuevo sin tarjetas") { shows("\nclasica") && layout().frames.isEmpty }
         app.reload(settings()); check("sin integrar no hay ni rastro", layout().frames.isEmpty)

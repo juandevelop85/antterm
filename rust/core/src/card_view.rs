@@ -291,11 +291,13 @@ impl Terminal {
     pub fn can_repeat(&self, id: u32) -> bool {
         let Some(command) = self.card(id).and_then(known_command) else { return false };
         // `encode_paste` quita los demás controles.
-        if !command.chars().all(|c| !c.is_control() || matches!(c, '\n' | '\t') && self.modes.bracketed_paste) {
+        // El modo no basta: pudo dejarlo puesto un programa en un shell que no lo usa.
+        let paste = self.modes.bracketed_paste && self.cards.brackets;
+        if !command.chars().all(|c| !c.is_control() || matches!(c, '\n' | '\t') && paste) {
             return false;
         }
         let writing = self.cards().next_back().filter(|c| c.state == CardState::Writing && self.cards_active());
-        let Some(input) = writing.and_then(|c| c.input) else { return false };
+        let Some(input) = writing.and_then(|c| c.input).filter(|p| self.after_prompt(*p)) else { return false };
         // Tras una fila llena, el cursor puede seguir en ella o estar ya en la siguiente.
         let place = |p: GridPoint| if p.col >= self.cols { GridPoint::new(p.line + 1, 0) } else { p };
         let input = place(input);

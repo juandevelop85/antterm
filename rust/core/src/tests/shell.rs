@@ -250,6 +250,7 @@ fn ciclo_completo() {
     let c = sh.run(by("for i in 1 2\rdo echo n$i\rdone", "for i in 1 2\rdo echo n$i\rdone", "for i in 1 2\recho n$i\rend"));
     ok(&c, by("for i in 1 2\ndo echo n$i\ndone", "for i in 1 2; do echo n$i; done", "for i in 1 2\necho n$i\nend"));
     assert_eq!(sh.output(&c), "n1\nn2");
+    sh.wait("se puede repetir", |t| t.can_repeat(c.id));
     // Sin salto final, y caracteres que hay que entrecomillar.
     let c = sh.run("printf '%s' 'a;b  ñ日'\"\\$x\"");
     ok(&c, "printf '%s' 'a;b  ñ日'\"\\$x\"");
@@ -622,17 +623,44 @@ mod bash {
         let home = Home::new("HISTCONTROL=ignoreboth");
         let sh = start(&home);
         sh.run("echo publico");
-        assert_eq!(sh.run(" ls secreto").command.as_deref(), Some(" ls secreto"));
-        assert_eq!(sh.run(" echo secreto").command, None);
-        // Un espacio que acaba en una parada de tabulador pudo ser un tabulador: ni el anterior ni uno inventado.
-        assert_eq!(sh.run(" echo      a").command, None);
+        // Lo que bash no guarda queda sin comando, pero con su tarjeta y su salida.
+        for c in [" ls /dev/null", " echo secreto", " echo      a"] {
+            let c = sh.run(c);
+            assert_eq!((c.command.as_deref(), c.status, c.incomplete), (None, Some(0), false));
+            assert!(!sh.output(&c).is_empty() && !sh.s.with(|t| t.can_repeat(c.id)))
+        }
         ok(&sh.run("echo b"), "echo b");
         for _ in 0..3 {
-            ok(&sh.run("echo a      b"), "echo a      b")
+            let c = sh.run("echo a      b");
+            ok(&c, "echo a      b");
+            assert!(sh.s.with(|t| t.can_repeat(c.id)))
         }
         // Las mismas letras con el espacio delante no son el mismo comando.
         assert_eq!(sh.run(" echo a      b").command, None);
         assert_eq!(sh.run(" for i in 1\rdo echo a      b; done").command, None)
+    }
+    /// Los tabuladores llegan al pegar. Se ven como espacios, tantos como diga lo que ocupa el prompt con sus colores.
+    #[test]
+    fn tabuladores_en_bash() {
+        for (rc, all) in [("", true), ("PS1='1234567 '", true), ("PS1='\\[\\e[31m\\]ñ日\\[\\e[0m\\]$ '", true), ("HISTCONTROL=ignoreboth", false)] {
+            let home = Home::new(rc);
+            let sh = start(&home);
+            sh.wait("2004", |t| t.modes().bracketed_paste);
+            for (c, sure) in [("\techo uno", true), ("\t \techo uno", true), ("echo a\tb", true), ("echo 'a \t  b'\tc", true), ("\techo 'a\tb'", all)] {
+                for _ in 0..2 {
+                    sh.s.paste(c);
+                    let c2 = sh.run("");
+                    assert_eq!((c2.command.as_deref(), sh.s.with(|t| t.can_repeat(c2.id))), (Some(c).filter(|_| sure), sure), "{rc} {c:?}\n{}", sh.screen())
+                }
+                // Sin guardar, se vería igual que el anterior.
+                if rc.contains("ignore") && c.starts_with('\t') {
+                    let spaces = sh.s.with(|t| t.cards().rev().nth(1).and_then(|c| Some((c.input?, c.output?))).map(|(p, _)| t.line(p.line).unwrap().text()[p.col..].trim_end().to_string())).unwrap();
+                    assert!(spaces.starts_with(' ') && !spaces.contains('\t'));
+                    let got = sh.run(&spaces).command;
+                    assert!(got.as_deref().is_none_or(|g| g.trim_start() == spaces.trim_start()), "{got:?}")
+                }
+            }
+        }
     }
     #[test]
     fn historial_que_no_sirve() {
@@ -640,9 +668,37 @@ mod bash {
             let home = Home::new(rc);
             home.write(".bash_history", "ls      viejo\n");
             let sh = start(&home);
-            assert_eq!(sh.run("echo hola").command.as_deref(), Some("echo hola"), "{rc}");
+            let c = sh.run("echo hola");
+            assert_eq!((c.command.as_deref(), sh.output(&c).as_str()), (None, "hola"), "{rc}");
             assert_eq!(sh.run("for i in 1\rdo echo $i; done").command, None, "{rc}")
         }
+        // HISTIGNORE solo deja sin comando a los que salta y a los que podrían verse igual que otro.
+        let sh = start(&Home::new("HISTIGNORE='ls*:for*'"));
+        sh.wait("2004", |t| t.modes().bracketed_paste);
+        for (c, known) in [("echo hola", true), ("ls /dev/null", false), ("echo 'a  b'", true), ("echo 'a  b'", true), ("echo a\tb", false), ("ls a       b", false), ("for i in 1; do echo $i; done", false)] {
+            sh.s.paste(c);
+            let c2 = sh.run("");
+            assert_eq!((c2.command.as_deref(), sh.s.with(|t| t.can_repeat(c2.id))), (Some(c).filter(|_| known), known), "{c}")
+        }
+    }
+    /// Un proceso en segundo plano escribe otro texto donde está el comando, antes de pulsar Intro.
+    #[test]
+    fn texto_de_fondo_sobre_el_comando() {
+        let home = Home::new("");
+        home.write("registro", "\x1b7\r\x1b[2Cecho FALSO\x1b[K\x1b8");
+        let sh = start(&home);
+        sh.run("(until [ -e ya ]; do sleep 0.05; done; cat registro) &");
+        sh.write("ls /dev/null");
+        sh.text("$ ls /dev/null");
+        home.write("ya", "");
+        sh.text("$ echo FALSO");
+        let c = sh.run("");
+        assert_eq!((c.command.as_deref(), c.status), (None, Some(0)));
+        // Debajo, bash avisa de que terminó lo que estaba en segundo plano.
+        assert!(sh.output(&c).starts_with("/dev/null") && !sh.s.with(|t| t.can_repeat(c.id)));
+        let c = sh.run("ls /dev/null");
+        ok(&c, "ls /dev/null");
+        assert!(sh.s.with(|t| t.can_repeat(c.id)))
     }
     #[test]
     fn formatos_del_historial() {
@@ -658,9 +714,13 @@ mod bash {
         ] {
             let home = Home::new(rc);
             let sh = start(&home);
+            // Sin poder separar la fecha no se sabe ninguno.
+            let known = !rc.starts_with("readonly");
             for _ in 0..3 {
-                ok(&sh.run("echo uno"), "echo uno");
-                ok(&sh.run("echo dos"), "echo dos");
+                for c in ["echo uno", "echo dos"] {
+                    let c2 = sh.run(c);
+                    assert_eq!((c2.command.as_deref(), c2.status), (Some(c).filter(|_| known), Some(0)), "{rc}")
+                }
                 assert_eq!(sh.run(many).command.as_deref(), multi, "{rc}")
             }
         }
@@ -1312,6 +1372,76 @@ mod zsh {
             assert!(!sh.shown(Some(&done[0])).contains("exit 3") && !sh.active())
         }
     }
+    /// Una trampa DEBUG se activa con cada línea, también de las nuestras: vista clásica, y salta lo mismo que sin tarjetas.
+    #[test]
+    #[cfg_attr(target_os = "linux", ignore = "la ejecuta linux/test.sh con zsh")]
+    fn trampa_debug() {
+        let traps = ["trap 'print -r -- \"+ $ZSH_DEBUG_CMD\" >> ~/log' DEBUG", "TRAPDEBUG() { print -r -- \"+ $ZSH_DEBUG_CMD\" >> ~/log }", "setopt no_debug_before_cmd; trap 'print + >> ~/log' DEBUG"];
+        for trap in traps {
+            for (before, after) in [("", ""), ("", "\nprecmd() { mio=$? }"), ("precmd_functions+=(f); f() { PS1='$ ' }\n", ""), ("setopt ksh_arrays sh_glob no_unset warn_create_global sh_word_split\n", "")] {
+                let [a, b] = [false, true].map(|cards| {
+                    let home = Home::new(&format!("{before}{trap}{after}"));
+                    let sh = open(&home, cards, &[]);
+                    let prompts = |n: usize| {
+                        sh.wait("prompt", |t| t.screen_text().matches('$').count() == n);
+                        std::thread::sleep(Duration::from_millis(100))
+                    };
+                    prompts(1);
+                    let start = home.read("log").unwrap_or_default();
+                    for (i, c) in ["true", "(exit 3)", ""].iter().enumerate() {
+                        sh.write(&format!("{c}\r"));
+                        prompts(i + 2)
+                    }
+                    assert!(!sh.active());
+                    let all = home.read("log").unwrap_or_default();
+                    (all[start.len()..].to_string(), start.lines().filter(|l| l.starts_with('+')).count(), sh.screen())
+                });
+                assert_eq!((&a.0, &a.2), (&b.0, &b.2), "{before}{trap}{after}");
+                // Solo antes del primer prompt ve cómo se quita lo nuestro.
+                assert!(b.1 <= a.1 + 12, "{} {}: {before}{trap}{after}", a.1, b.1)
+            }
+        }
+        // Si el usuario guardó nuestro `precmd` dentro del suyo, sigue sin dar errores ni cambiar $?.
+        let home = Home::new("functions[viejo]=$functions[precmd]; precmd() { viejo; mio=$? }; trap : DEBUG");
+        let sh = open(&home, true, &[]);
+        sh.text("$");
+        sh.write("(exit 3)\r");
+        sh.write("echo \"<$mio $+functions[_ant_precmd]>\"\r");
+        sh.text("\n<3 0>");
+        assert!(!sh.active() && !sh.screen().contains("not found"), "{}", sh.screen())
+    }
+    /// La que se pone con la sesión empezada deja la vista clásica desde el prompt siguiente.
+    #[test]
+    #[cfg_attr(target_os = "linux", ignore = "la ejecuta linux/test.sh con zsh")]
+    fn trampa_debug_a_mitad_de_sesion() {
+        let [a, b] = [false, true].map(|cards| {
+            let home = Home::new("");
+            home.write("trampa", "trap 'print + >> ~/log' DEBUG\n");
+            let sh = open(&home, cards, &[]);
+            let mut n = 0;
+            let mut run = |c: &str| {
+                n += 1;
+                sh.wait("prompt", |t| t.screen_text().lines().filter(|l| l.starts_with('$')).count() == n);
+                std::thread::sleep(Duration::from_millis(150));
+                sh.write(&format!("{c}\r"));
+                std::thread::sleep(Duration::from_millis(150));
+                home.read("log").unwrap_or_default().lines().count()
+            };
+            // Otra trampa que nombra DEBUG, o una que solo dura lo que su función, no cuentan.
+            run("trap ': $DEBUG' ZERR; f() { setopt local_options local_traps; trap : DEBUG }; f; false");
+            run("true");
+            assert_eq!(sh.active(), cards);
+            let at = [". ~/trampa", "true", ""].map(&mut run);
+            assert!(!sh.active());
+            // No queda nada nuestro.
+            run("trap - DEBUG; echo \"<$#precmd_functions $#preexec_functions ${(M)#${(k)functions}:#_ant*} ${(M)#${(k)parameters}:#_ant*}>\"");
+            sh.text("\n<0 0 0 0>");
+            assert!(!sh.screen().contains("_ant_"), "{}", sh.screen());
+            at
+        });
+        assert!(b[0] <= a[0] + 12, "{a:?} {b:?}");
+        assert_eq!((a[1] - a[0], a[2] - a[1]), (b[1] - b[0], b[2] - b[1]))
+    }
     /// Usa el oh-my-zsh instalado sin escribir en él.
     #[test]
     #[cfg_attr(target_os = "linux", ignore = "la ejecuta linux/test.sh con zsh")]
@@ -1373,7 +1503,7 @@ mod zsh {
             let sh = start(&home);
             sh.run("echo antes");
             for _ in 0..2 {
-                // Vacío si zsh no lo sabe: entonces se lee de la pantalla o queda desconocido.
+                // Vacío si zsh no lo sabe: entonces queda desconocido.
                 let c = sh.run(" echo  a     b").command;
                 assert!(c.as_deref().is_none_or(|c| c == " echo  a     b") && (c.is_some() || rc == "HISTSIZE=0"), "{rc}: {c:?}")
             }
@@ -1652,6 +1782,20 @@ mod fish {
         let c = sh.run("fish -c 'source ~/.cache/antterm/fish/ant.fish; functions -a | grep -c _ant_; set | grep -c _ant_'");
         assert_eq!(sh.output(&c), "0\n0")
     }
+    /// Una versión sin las marcas que hacen falta no usa la clave, pero borra su archivo.
+    #[test]
+    #[ignore = "la ejecuta linux/test.sh con fish"]
+    fn version_antigua() {
+        let home = Home::new("");
+        let text = include_str!("../../shell/ant.fish");
+        let old = text.replace("([4-9]|", "([^4]|");
+        assert_ne!(text, old);
+        home.write("ant.fish", &old);
+        home.write("clave", "k");
+        let sh = start(&home);
+        let c = sh.run("fish -c 'source ~/ant.fish ~/clave; functions -a | grep -c _ant_; set | grep -c _ant_; test -e ~/clave; or echo borrada'");
+        assert_eq!(sh.output(&c), "0\n0\nborrada")
+    }
     /// Volver a cargar la configuración no pierde ni duplica tarjetas.
     #[test]
     #[ignore = "la ejecuta linux/test.sh con fish"]
@@ -1748,6 +1892,14 @@ fn que_shells_se_integran() {
     std::fs::File::options().write(true).open(&file).unwrap().set_modified(day).unwrap();
     run("/usr/bin/fish", &[]).unwrap();
     assert!(keys().len() == 1 && !file.exists());
+    // Ni lo que dejó a medias un antTerm que se cerró de golpe, tampoco si el script ya está bien.
+    for (shell, dir) in [("/usr/bin/fish", dir), ("/bin/zsh", ours.to_path_buf())] {
+        let [old, new] = ["a.tmp", "b.tmp"].map(|n| dir.join(n));
+        std::fs::File::create(&old).unwrap().set_modified(day).unwrap();
+        std::fs::write(&new, "").unwrap();
+        run(shell, &[]).unwrap();
+        assert!(!old.exists() && new.exists(), "{shell}")
+    }
     let quoted = shell::integrate("/usr/bin/fish", &env(&[]), &home.0.join("a'b\\c")).unwrap();
     assert!(quoted.args[1].contains("/a\\'b\\\\c/fish/ant.fish'"), "{}", quoted.args[1]);
     // Sin poder escribir: vista clásica.

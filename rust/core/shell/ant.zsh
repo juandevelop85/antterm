@@ -43,10 +43,35 @@ _ant_done() {
   _ant_mark D ";e=$1$mark"
 }
 
+# Quita todo lo nuestro: vista clásica. Es para las trampas DEBUG del usuario, que saltarían con cada línea.
+_ant_leave() {
+  # La trampa vuelve al salir de aquí.
+  { builtin emulate -L zsh -o no_xtrace -o no_all_export; builtin trap - DEBUG } 2>/dev/null
+  _ant_unwrap
+  # Una C sin B le dice al motor que no espere más tarjetas.
+  if [[ $_ant_state == running ]]; then
+    _ant_done $1 0
+    _ant_mark C
+  fi
+  precmd_functions=(${precmd_functions:#_ant_*})
+  preexec_functions=(${preexec_functions:#_ant_*})
+  if [[ $functions[precmd] == $_ant_own ]]; then builtin unfunction precmd; fi
+  builtin unfunction -m '_ant_*'
+  builtin unset -m '_ant_*'
+  # Puede seguir dentro del `precmd` del usuario.
+  if (( $+functions[precmd] )); then _ant_first() { builtin return $? }; fi
+}
+
 # Primero de precmd_functions: el comando terminó, o el prompt acabó sin ejecutar nada.
 _ant_precmd() {
   {
     builtin local ant_status=$? eol=0
+    # Un comando pudo poner la trampa. Mirarlo cuesta un subshell: no se hace en cada Intro vacío.
+    if [[ $_ant_state != shown ]]; then
+      case "$(builtin trap)" in
+        (*"trap -- "*" DEBUG"*|*"TRAPDEBUG ()"*) _ant_leave $ant_status; builtin return 0 ;;
+      esac
+    fi
     if [[ -o prompt_sp && -o prompt_cr ]]; then eol=1; fi
     builtin emulate -L zsh -o no_xtrace -o no_all_export
   } 2>/dev/null
@@ -118,6 +143,9 @@ _ant_preexec() {
 # Cuerpo del `precmd` provisional. El usuario pudo guardarlo dentro del suyo: entonces no se borra, y conserva $?.
 _ant_first() {
   builtin local ant_status=$?
+  case "$(builtin trap)" in
+    (*"trap -- "*" DEBUG"*|*"TRAPDEBUG ()"*) _ant_leave $ant_status; builtin return $ant_status ;;
+  esac
   builtin emulate -L zsh -o no_xtrace -o no_all_export
   _ant_order
   if [[ $functions[precmd] == $_ant_own ]]; then

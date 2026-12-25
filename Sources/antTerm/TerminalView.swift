@@ -370,8 +370,12 @@ final class TerminalView: NSView, NSTextInputClient, NSSearchFieldDelegate {
 
     // MARK: Teclado
 
+    /// Los atajos de las tarjetas solo lo son donde las hay: en la vista clásica o con vim, la tecla es del programa.
+    private func shortcut(_ e: NSEvent) -> String? {
+        Shortcuts.action(for: e, in: config).flatMap { ["previous_command", "next_command"].contains($0) && !session.withTerminal { $0.cardsActive } ? nil : $0 }
+    }
     override func performKeyEquivalent(with e: NSEvent) -> Bool {
-        guard e.type == .keyDown, window?.firstResponder === self, let action = Shortcuts.action(for: e, in: config) else { return false }
+        guard e.type == .keyDown, window?.firstResponder === self, let action = shortcut(e) else { return false }
         delegate?.terminal(self, perform: action)
         return true
     }
@@ -408,7 +412,7 @@ final class TerminalView: NSView, NSTextInputClient, NSSearchFieldDelegate {
         if hasExited { delegate?.terminalExited(self); return }
         if e.isARepeat, keptKey == e.keyCode { return }
         keptKey = nil
-        if let action = Shortcuts.action(for: e, in: config) { delegate?.terminal(self, perform: action); return }
+        if let action = shortcut(e) { delegate?.terminal(self, perform: action); return }
         NSCursor.setHiddenUntilMouseMoves(true)
         pointer = nil
         restartBlink()
@@ -589,6 +593,7 @@ final class TerminalView: NSView, NSTextInputClient, NSSearchFieldDelegate {
             pressedCardButton = nil
             let at = convert(e.locationInWindow, from: nil)
             if let now = session.withTerminal({ button(at: at, $0) }), now == b, b.enabled, e.clickCount < 2 { perform(b.action, on: b.card) } // un doble clic no repite dos veces
+            followSoon(after: NSEvent.doubleClickInterval) // hasta entonces, el botón tampoco se mueve
             return
         }
         if pressedButton != nil { _ = report(.release, 0, e); pressedButton = nil; return }
@@ -686,7 +691,7 @@ final class TerminalView: NSView, NSTextInputClient, NSSearchFieldDelegate {
     }
     private func followIfClose() {
         // Con el botón pulsado, la vista no se mueve bajo el puntero: se vuelve a mirar al soltarlo.
-        if selectionAnchor != nil { return }
+        if selectionAnchor != nil || pressedCardButton != nil { return }
         let follow = session.withTerminal { t in
             guard !t.atBottom, t.shouldFollow else { return false }
             t.scrollToBottom()

@@ -82,6 +82,7 @@ void ant_term_set_cards_visible(AntTerminal *t, bool on);
 AntBuf ant_term_card_header(const AntTerminal *t, uint32_t id, bool buttons);
 AntBuf ant_term_card_text(const AntTerminal *t, uint32_t id, uint8_t action);
 bool ant_term_can_repeat(const AntTerminal *t, uint32_t id);
+bool ant_term_cards_active(const AntTerminal *t);
 int64_t ant_term_step_card(const AntTerminal *t, int64_t from, ptrdiff_t delta); // -1: ninguna
 void ant_term_reveal_card(AntTerminal *t, uint32_t id);
 double ant_term_next_tick(const AntTerminal *t); // segundos; -1: nada en marcha

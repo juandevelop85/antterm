@@ -52,4 +52,7 @@ if test -r "$argv[1]"; and string match -qr '^([4-9]|\d\d)' -- "$version"
     function _ant_read --on-event fish_read
         set -q _ant_running[1]; and _ant_mark R
     end
+else if test -n "$argv[1]"
+    # Un fish anterior al 4 tampoco deja la clave por ahí.
+    command rm -f $argv[1] 2>/dev/null
 end

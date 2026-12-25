@@ -49,7 +49,7 @@ La firma es ad hoc: sirve para este Mac, no para distribuir la app. Los scripts 
 Cada comando y su salida forman una tarjeta. Al ejecutarlo, el prompt deja paso a una cabecera con la carpeta, la rama de Git, cómo terminó y cuánto tardó. Los que fallan llevan el borde rojo y el texto «Error N». Se sigue escribiendo en el prompt de tu shell, con tu tema, tu autocompletado, tu historial y tus plugins.
 
 - **Con el ratón:** al pasar por una tarjeta aparecen «Copiar comando», «Copiar salida» y «Repetir». El menú contextual ofrece lo mismo y «Copiar todo».
-- **Con el teclado:** ⌘↑ y ⌘↓ seleccionan la tarjeta anterior o la siguiente, y ⌘C copia su salida. Escape, o escribir, quita la selección.
+- **Con el teclado:** ⌘↑ y ⌘↓ seleccionan la tarjeta anterior o la siguiente, y ⌘C copia su salida. Escape, o escribir, quita la selección. En la vista clásica y en los programas a pantalla completa, como vim, ⌘↑ y ⌘↓ llegan al programa.
 - **Repetir** solo escribe el comando; tú pulsas Intro. Está disponible con el prompt vacío y sin nada en marcha.
 
 Para volver a la vista clásica, `command-cards = false`. Los paneles abiertos cambian al recargar la configuración; los que se abrieron sin tarjetas siguen sin ellas aunque las actives después.
@@ -68,12 +68,14 @@ antTerm no modifica tus archivos. Guarda un script propio en su carpeta de cach�
 - SSH, tmux o un shell abierto dentro de otro son una sola tarjeta hasta que terminan.
 - `exec zsh` (o `bash`, o `fish`) deja ese panel sin tarjetas. Para volver a cargar tu configuración, usa `source` con su archivo o abre otro panel.
 - No se han probado Powerlevel10k, Starship, direnv, zoxide ni atuin. Con un tema que rehaga el prompt a su manera, algún comando puede ir sin tarjeta o verse todo en la vista clásica.
-- «Copiar salida» se desactiva si puede faltar parte de ella. «Repetir», si no se sabe con certeza qué se ejecutó; en bash pasa, por ejemplo, con tabuladores dentro del comando.
+- «Copiar salida» se desactiva si puede faltar parte de ella. «Repetir» y «Copiar comando», si no se sabe con certeza qué se ejecutó.
+- En zsh, una trampa `DEBUG` lleva ese panel a la vista clásica, porque saltaría con cada línea de antTerm. Si la pones con la sesión empezada, el cambio llega en el prompt siguiente, y las tarjetas no vuelven hasta abrir otro panel.
 - Una línea cancelada con Ctrl+C se oculta, salvo si ocupaba varias líneas.
 - Si buscar la rama se queda bloqueado, por ejemplo en un disco de red, las tarjetas siguientes de ese panel no la muestran.
 
 En bash, además:
 
+- «Repetir» y «Copiar comando» necesitan que el comando quede en el historial de bash. No los tienen, por ejemplo, los que empiezan por espacio con `HISTCONTROL=ignorespace` o `ignoreboth`, los que salta `HISTIGNORE` ni varias líneas pegadas de una vez. «Copiar salida» funciona igual.
 - Si tus archivos de inicio ponen una trampa `DEBUG`, se usa la vista clásica. Algunas herramientas la instalan sin avisar.
 - Con `PROMPT_COMMAND`, lo que este escribe cuenta como salida del comando anterior, y su tiempo, como duración. Si un comando termina sin salto de línea (`printf`, `curl`), su salida no se puede copiar y el siguiente va sin tarjeta.
 - Lo de antTerm va al final de `PROMPT_COMMAND`. Si tu configuración comprueba la variable entera, o cómo acaba, antes de añadir algo, lo añadirá otra vez al recargarla.
@@ -85,7 +87,7 @@ En fish, además:
 
 - Un comando suspendido con Ctrl+Z figura como terminado, porque fish no lo trata como un error.
 - Las tarjetas dependen de las marcas que fish 4 envía por su cuenta al dibujar el prompt. Si una versión no las envía, se usa la vista clásica.
-- «Repetir» puede quedar desactivado en un prompt que cambia de largo mientras se ve, como los que consultan Git aparte. Vuelve con el primero que no cambie.
+- «Repetir» puede quedar desactivado en un prompt cuya última línea cambia mientras se ve, como los que consultan Git aparte. Vuelve con el primero que no cambie.
 - Lo que escriban tus funciones de los eventos `fish_prompt` y `fish_postexec` cuenta como salida del comando anterior.
 
 ### Panel Git
@@ -165,15 +167,15 @@ El panel Git ejecuta el `git` instalado en una cola aparte, sin pasar por un she
 Tools/test.sh
 ```
 
-Primero pasa las 207 pruebas del motor en Rust que corresponden a macOS, tarjetas incluidas, y después 86 en Swift, que lo recorren entero a través de los envoltorios: secuencias VT, Unicode, historial, entrada, configuración, divisiones, entrada aleatoria y Git (repositorios temporales con remotos en disco). Catorce de las de Swift ejecutan procesos en PTY reales, entre ellos zsh, vim, Neovim, less, top y curses. La de Neovim se omite si no está en `/opt/homebrew/bin`; la de curses necesita `python3`.
+Primero pasa las 210 pruebas del motor en Rust que corresponden a macOS, tarjetas incluidas, y después 86 en Swift, que lo recorren entero a través de los envoltorios: secuencias VT, Unicode, historial, entrada, configuración, divisiones, entrada aleatoria y Git (repositorios temporales con remotos en disco). Catorce de las de Swift ejecutan procesos en PTY reales, entre ellos zsh, vim, Neovim, less, top y curses. La de Neovim se omite si no está en `/opt/homebrew/bin`; la de curses necesita `python3`.
 
 ```bash
 build/antTerm.app/Contents/MacOS/antTerm --smoke-test /tmp/ant-humo
 ```
 
-La prueba de humo abre la app real durante unos segundos y hace 223 comprobaciones con eventos de teclado y ratón: comandos, tarjetas, Ctrl+C, copiar/pegar, búsqueda, vim, redimensionado, divisiones, pestañas y panel Git. La parte de PR usa un `gh` simulado; no se ha creado ninguna PR real. Guarda capturas del render y usa un portapapeles privado. Los eventos son sintéticos: no sustituye a usarla a mano, sobre todo con IME, varios monitores o pantalla completa.
+La prueba de humo abre la app real durante unos segundos y hace 227 comprobaciones con eventos de teclado y ratón: comandos, tarjetas, Ctrl+C, copiar/pegar, búsqueda, vim, redimensionado, divisiones, pestañas y panel Git. La parte de PR usa un `gh` simulado; no se ha creado ninguna PR real. Guarda capturas del render y usa un portapapeles privado. Los eventos son sintéticos: no sustituye a usarla a mano, sobre todo con IME, varios monitores o pantalla completa.
 
-Última medición de referencia (M3 Pro, 110×34): `seq 1 400000` en 0,5 s y 0,014 ms para preparar un fotograma, igual que con el motor anterior. No se ha comparado con Ghostty.
+Última medición de referencia (M3 Pro): `seq 1 400000` en 0,5 s. Preparar un fotograma de 100×60 con 10 tarjetas cuesta 0,026 ms de CPU con líneas cortas, como las de `seq`, y de 0,045 a 0,050 ms con líneas largas, como las de `ls -l`. No se ha comparado con Ghostty.
 
 ## Limitaciones frente a Ghostty
 
@@ -279,9 +281,9 @@ Tools/test-linux.sh
 
 Necesita Podman. La primera vez crea una imagen a partir de `rust:slim` con paquetes de Debian ([linux/Containerfile](linux/Containerfile)). Ejecuta tres grupos y guarda capturas en `build/pruebas-linux`:
 
-- **Motor:** 218 pruebas con bash, y después las de integración con el shell otra vez con zsh (29) y con fish (34). La de Neovim se omite si no está instalado, como en ese contenedor.
+- **Motor:** 221 pruebas con bash, y después las de integración con el shell otra vez con zsh (31) y con fish (35). La de Neovim se omite si no está instalado, como en ese contenedor.
 - **App por dentro:** 363 comprobaciones, a escala 1 y 1,25, de terminal y desplazamiento (con y sin tarjetas), tarjetas de comandos, pestañas, divisiones y panel Git, con repositorios temporales y un `gh` simulado.
-- **Teclado y ratón:** 105 comprobaciones con un teclado, un ratón, un trackpad y un método de entrada virtuales en un escritorio Wayland (sway) sin pantalla.
+- **Teclado y ratón:** 107 comprobaciones con un teclado, un ratón, un trackpad y un método de entrada virtuales en un escritorio Wayland (sway) sin pantalla.
 
 Para construir el paquete Nix en un contenedor y pasar los dos últimos grupos con el resultado (capturas en `build/pruebas-nix`):
 

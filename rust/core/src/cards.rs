@@ -1,5 +1,5 @@
 //! Tarjetas de comandos: tramos contiguos de la pantalla principal y su historial, marcados por el shell con OSC 133.
-use crate::cell::{Cell, Line, EOL_MARK, SPACER, SPACER_HEAD, WIDE_HEAD};
+use crate::cell::{Cell, Line, EOL_MARK, SPACER, SPACER_HEAD};
 use crate::parser::percent_decode;
 use crate::selection::GridPoint;
 use crate::terminal::Terminal;
@@ -147,8 +147,10 @@ pub(crate) struct Cards {
     unmeasured: Option<GridPoint>,
     /// Filas y columna de B respecto a A en el último prompt de fish que se midió.
     offset: Option<(usize, usize)>,
+    /// Lo que se veía delante de B en su fila.
+    lead: Option<String>,
     /// El shell usa el pegado entre corchetes en sus prompts.
-    brackets: bool,
+    pub brackets: bool,
     /// Tarjeta que se cerró al ver el shell parado, por si después llega su código.
     unsure: Option<u32>,
     /// Hay una B desde el último D.
@@ -323,8 +325,10 @@ impl Terminal {
         if probe.command.as_ref().is_some_and(|s| s.trim().is_empty()) || self.find_command_end(&probe).is_some() {
             return None;
         }
-        // El más cercano al cursor: el propio prompt puede contener el mismo texto.
-        let rows = (c.prompt..self.screen_top() + self.cur.y).rev();
+        // El más cercano al cursor: el propio prompt puede contener el mismo texto. Un proceso en segundo plano pudo escribir
+        // miles de filas desde entonces: solo se mira en las últimas pantallas.
+        let end = self.screen_top() + self.cur.y;
+        let rows = (c.prompt.max(end.saturating_sub(4 * self.rows))..end).rev();
         let mut places = rows.flat_map(|y| (0..self.cols).map(move |x| GridPoint::new(y, x)));
         places.find(|p| {
             probe.input = Some(*p);
@@ -334,51 +338,6 @@ impl Terminal {
     /// Posición del cursor; tras llenar la fila, la columna es `cols`.
     pub(crate) fn cursor_point(&self) -> GridPoint {
         GridPoint::new(self.screen_top() + self.cur.y, self.cur.x + self.cur.pending_wrap as usize)
-    }
-    /// Lee el comando de la pantalla si ocupa una sola línea lógica, justo encima del cursor.
-    /// En la duda, `None`: «Repetir» escribiría otra cosa.
-    fn read_command(&self, c: &Card) -> Option<String> {
-        let input = c.input?;
-        let first = input_row(input, self.cols);
-        let mut p = GridPoint::new(first, if first == input.line { input.col } else { 0 });
-        let mut text = String::new();
-        // Hueco sin escribir tras el comando, texto después de él y última columna escrita de la línea.
-        let (mut gap, mut after, mut end) = (false, false, 0);
-        // Un tabulador acaba siempre en una de estas columnas, y se ve como espacios o como celdas sin escribir.
-        let stop = |x: usize| x % 8 == 0 || self.tabs.get(x) == Some(&true) || x + 1 == self.cols;
-        let (mut blank, mut crossed, mut tab) = (false, false, false);
-        loop {
-            let l = self.line(p.line)?;
-            for (x, cell) in l.cells.iter().enumerate().skip(p.col).filter(|(_, c)| !c.has(SPACER | SPACER_HEAD)) {
-                let written = cell.cp != 0 && cell.cp != 32;
-                if !gap {
-                    crossed |= blank && stop(x);
-                    tab |= written && crossed;
-                    (blank, crossed) = (!written, crossed && !written)
-                } else if blank && cell.cp != 0 {
-                    // Fin del hueco.
-                    tab |= stop(x);
-                    blank = false
-                }
-                gap |= cell.cp == 0;
-                if written {
-                    after |= gap;
-                    end = x + 1 + cell.has(WIDE_HEAD) as usize
-                }
-                if !gap {
-                    cell.push_text(&mut text)
-                }
-            }
-            if !l.wrapped {
-                break;
-            }
-            p = GridPoint::new(p.line + 1, 0)
-        }
-        text.truncate(text.trim_end_matches(' ').len());
-        // La parte derecha del prompt acaba en el borde o a una columna de él.
-        let at_edge = end + 1 >= self.cols;
-        let unsure = tab || if after { !at_edge } else { at_edge && text.contains("  ") };
-        (p.line + 1 == self.screen_top() + self.cur.y && !unsure && !text.trim().is_empty() && shown_as_typed(&text)).then_some(text)
     }
     /// Texto de una línea lógica desde `p` hasta el primer hueco sin escribir, y la fila que la sigue.
     fn typed_text(&self, p: GridPoint) -> (String, usize) {
@@ -411,7 +370,7 @@ impl Terminal {
             }
             // Una barra al final une las dos líneas y no se guarda.
             let forms = [(line, false), (line.trim_end_matches(' '), false), (line.strip_suffix('\\').unwrap_or(line), true)];
-            let Some((after, cut)) = forms.into_iter().find_map(|(s, cut)| Some((rest.strip_prefix(s)?, cut))) else { return false };
+            let Some((after, cut)) = forms.into_iter().find_map(|(s, cut)| Some((after_shown(rest, s)?, cut))) else { return false };
             if next >= end {
                 return next == end && !cut && after.trim_matches(' ').is_empty() && !command.trim().is_empty() && shown_as_typed(command);
             }
@@ -645,10 +604,8 @@ impl Terminal {
         let found = if verify { text.and_then(|s| self.verified_input(&c, s, ps2)) } else if c.input.is_some() || by_fish { self.moved_input(&c, text) } else { None };
         c.input = found.or(c.input).filter(|p| input_row(*p, cols) < y);
         c.output = Some(y.max(c.first_shown(cols)));
-        c.command = match command {
-            Some(s) if !verify || found.is_some() => s,
-            _ => self.read_command(&c),
-        };
+        // Nunca se lee de la pantalla: ahí pudo escribir cualquiera.
+        c.command = command.flatten().filter(|_| !verify || found.is_some());
         c.started = Some(Instant::now());
         let end = self.find_command_end(&c);
         let mut tail = end.map_or(0, |p| p.line);
@@ -683,12 +640,23 @@ impl Terminal {
             }
             self.input_mark();
             self.cards.offset = self.cards.list.back().and_then(|c| c.input.map(|p| (p.line - c.prompt, p.col)));
+            self.cards.lead = Some(self.text_before(self.cursor_point()));
             self.cards.update_guard()
         }
         if !self.is_alt && self.is_running() && !std::mem::take(&mut self.cards.asking) {
             self.cards.reading = Some(self.screen_top() + self.cur.y);
             self.cards.reading_mid_row = self.cur.x > 0 || self.cur.pending_wrap
         }
+    }
+    /// Texto de una fila hasta `p`.
+    fn text_before(&self, p: GridPoint) -> String {
+        let mut s = String::new();
+        self.line(p.line).into_iter().flat_map(|l| l.cells.iter().take(p.col)).for_each(|c| c.push_text(&mut s));
+        s
+    }
+    /// En `p` sigue acabando el prompt. fish no lo dice al redibujarlo: si ahora es más corto, delante hay algo ya escrito.
+    pub(crate) fn after_prompt(&self, p: GridPoint) -> bool {
+        self.cards.lead.as_ref().is_none_or(|s| *s == self.text_before(p))
     }
     pub(crate) fn is_running(&self) -> bool {
         self.cards.list.back().is_some_and(|c| c.state == Running)
@@ -982,6 +950,29 @@ impl Terminal {
         self.trim_cards();
         self.cards.update_guard()
     }
+}
+
+/// Lo que sigue en `command` a la parte que se ve como `shown`. Según lo que ocupe el prompt, readline enseña un tabulador
+/// como 1 a 8 espacios.
+fn after_shown<'a>(command: &'a str, shown: &str) -> Option<&'a str> {
+    if !command.contains('\t') {
+        return command.strip_prefix(shown);
+    }
+    let (mut rest, mut shown) = (command, shown);
+    while let Some(c) = shown.chars().next() {
+        let blank = &rest[..rest.len() - rest.trim_start_matches([' ', '\t']).len()];
+        let tabs = blank.matches('\t').count();
+        if tabs == 0 {
+            (rest, shown) = (rest.strip_prefix(c)?, &shown[c.len_utf8()..]);
+            continue;
+        }
+        let after = shown.trim_start_matches(' ');
+        if !(blank.len()..=blank.len() + 7 * tabs).contains(&(shown.len() - after.len())) {
+            return None;
+        }
+        (rest, shown) = (&rest[blank.len()..], after)
+    }
+    Some(rest)
 }
 
 /// `false` si la pantalla puede enseñar algo distinto de lo escrito: controles como `^[`, bytes como `<00e9>`

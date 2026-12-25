@@ -95,6 +95,8 @@ extension Terminal {
     /// Acepta las marcas del shell que lleven esta clave. En una sesión lo hace el motor.
     package func enableCards(key: String) { key.lend { ant_term_enable_cards(ptr, $0, $1) } }
     public func setCardsVisible(_ on: Bool) { ant_term_set_cards_visible(ptr, on) }
+    /// false también en la vista clásica y en la pantalla alternativa.
+    public var cardsActive: Bool { ant_term_cards_active(ptr) }
     /// nil si la tarjeta no lleva cabecera.
     public func cardHeader(_ id: UInt32, buttons: Bool) -> Header? {
         let b = ant_term_card_header(ptr, id, buttons)

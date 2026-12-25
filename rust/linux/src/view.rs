@@ -797,7 +797,9 @@ impl TerminalView {
         }
         let (code, m) = (e.keycode(), mods_of(e.modifier_state()));
         let translated = self.translate(keyval, code, e.layout());
-        if let Some(a) = translated.and_then(|(k, s)| shortcut(&self.config(), k, m, s)) {
+        // Los atajos de las tarjetas solo lo son donde las hay: en la vista clásica o con vim, la tecla es del programa.
+        let ours = |a: &String| !matches!(a.as_str(), "previous_command" | "next_command") || self.session().with(|t| t.cards_active());
+        if let Some(a) = translated.and_then(|(k, s)| shortcut(&self.config(), k, m, s)).filter(ours) {
             self.emit(ViewEvent::Action(a));
             return Stop;
         }

@@ -60,7 +60,6 @@ pub fn integrate(shell: &str, env: &HashMap<String, String>, cache: &Path) -> Op
             install(cache, &dir, "ant.fish", include_str!("../shell/ant.fish"), &key).ok()?;
             let file = dir.join(format!("{}.key", new_key().ok()?));
             OpenOptions::new().write(true).create_new(true).mode(0o600).open(&file).and_then(|mut f| f.write_all(key.as_bytes())).ok()?;
-            remove_old_keys(&dir);
             let quoted = |p: &Path| Some(format!("'{}'", p.to_str()?.replace('\\', "\\\\").replace('\'', "\\'")));
             return Some(Launch {
                 argv0: "-fish".into(),
@@ -81,11 +80,12 @@ fn new_key() -> io::Result<String> {
     Ok(b.iter().map(|b| format!("{b:02x}")).collect())
 }
 
-/// Borra las claves que nadie leyó, por ejemplo porque config.fish arrancó otro programa en su lugar.
-fn remove_old_keys(dir: &Path) {
+/// Borra las claves que nadie leyó, por ejemplo porque config.fish arrancó otro programa en su lugar, y los scripts que se
+/// quedaron a medio instalar.
+fn remove_old_files(dir: &Path) {
     let old = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).is_ok_and(|t| t.elapsed().is_ok_and(|d| d.as_secs() > 24 * 3600));
     for f in fs::read_dir(dir).into_iter().flatten().flatten().map(|f| f.path()) {
-        if f.extension().is_some_and(|e| e == "key") && old(&f) {
+        if f.extension().is_some_and(|e| e == "key" || e == "tmp") && old(&f) {
             let _ = fs::remove_file(f);
         }
     }
@@ -99,6 +99,7 @@ fn install(cache: &Path, dir: &Path, name: &str, text: &str, unique: &str) -> io
             fs::set_permissions(d, Permissions::from_mode(0o700))?
         }
     }
+    remove_old_files(dir);
     let path = dir.join(name);
     if fs::read(&path).is_ok_and(|b| b == text.as_bytes()) {
         return Ok(());
