@@ -47,8 +47,10 @@ const PLACES: [&'static str; 7] = [
 pub fn find(name: &str) -> Option<String> {
     let path = std::env::var("PATH").unwrap_or_default();
     // Las entradas relativas se ignoran: dependerían de la carpeta actual.
-    let dirs = path.split(':').filter(|d| d.starts_with('/')).chain(PLACES);
-    let found = dirs.map(|d| format!("{d}/{name}")).find(|p| is_executable(p) && !std::path::Path::new(p).is_dir());
+    let path = path.split(':').filter(|d| d.starts_with('/'));
+    // En macOS se prefiere Homebrew: desde Finder el PATH solo trae los de /usr/bin.
+    let dirs: Vec<&str> = if cfg!(target_os = "macos") { PLACES.into_iter().chain(path).collect() } else { path.chain(PLACES).collect() };
+    let found = dirs.into_iter().map(|d| format!("{d}/{name}")).find(|p| is_executable(p) && !std::path::Path::new(p).is_dir());
     found
 }
 

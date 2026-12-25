@@ -1,8 +1,8 @@
-use crate::cell::{widths, Line, SPACER, SPACER_HEAD};
+use crate::cell::{widths, Line, EOL_MARK, SPACER, SPACER_HEAD};
 use crate::terminal::Terminal;
 
 /// Línea absoluta (estable aunque el historial avance) y columna.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct GridPoint {
     pub line: usize,
     pub col: usize,
@@ -107,18 +107,50 @@ impl Terminal {
         self.selection = Some(Selection::new(GridPoint::new(f, 0), GridPoint::new(f + self.total_lines() - 1, self.cols - 1)))
     }
 
+    /// Columnas seleccionadas de una línea, ambas incluidas. Un rectángulo lo es en lo que se ve: la fila del comando se dibuja
+    /// sin su prompt, así que ahí son otras columnas.
+    pub fn selected_columns(&self, sel: &Selection, line: usize) -> Option<(usize, usize)> {
+        let all = sel.columns(line, self.cols)?;
+        if !sel.rectangular || !self.cards_active() {
+            return Some(all);
+        }
+        let from = |line| self.visible_columns(line).map_or(0, |c| c.0);
+        let drawn = |p: GridPoint| p.col.saturating_sub(from(p.line)) + from(line);
+        let (a, b) = (drawn(sel.anchor), drawn(sel.head));
+        Some((a.min(b), a.max(b)))
+    }
     pub fn text_in(&self, sel: &Selection) -> String {
+        self.text_without(sel, 0)
+    }
+    /// Texto de la salida de un comando, sin lo que le añadió zsh.
+    pub(crate) fn output_in(&self, sel: &Selection) -> String {
+        self.text_without(sel, EOL_MARK)
+    }
+    fn text_without(&self, sel: &Selection, skip: u16) -> String {
         let mut out = String::new();
-        let last = sel.end().line;
-        for y in sel.start().line.max(self.first_abs())..=last {
-            let (Some(l), Some((a, b))) = (self.line(y), sel.columns(y, self.cols)) else { continue };
+        let (first, mut last) = (sel.start().line.max(self.first_abs()), sel.end().line);
+        let cards = self.cards_active();
+        while cards && last > first && self.visible_columns(last).is_none() {
+            last -= 1
+        }
+        for y in first..=last {
+            let (Some(l), Some((mut a, mut b))) = (self.line(y), self.selected_columns(sel, y)) else { continue };
+            let mut wrapped = l.wrapped;
+            if cards {
+                let Some((from, to)) = self.visible_columns(y) else { continue };
+                (a, b) = (a.max(from), (b + 1).min(to));
+                // Si lo que sigue está oculto, la línea acaba aquí.
+                wrapped &= self.visible_columns(y + 1).is_some()
+            } else {
+                b += 1
+            }
             let from = out.len();
-            for c in l.cells.iter().take(b + 1).skip(a) {
-                if !c.has(SPACER | SPACER_HEAD) {
+            for c in l.cells.iter().take(b).skip(a) {
+                if !c.has(SPACER | SPACER_HEAD | skip) {
                     c.push_text(&mut out)
                 }
             }
-            if !l.wrapped || sel.rectangular {
+            if !wrapped || sel.rectangular {
                 out.truncate(from + out[from..].trim_end_matches(' ').len());
                 if y < last {
                     out.push('\n')
@@ -175,7 +207,16 @@ impl Terminal {
         let mut n = self.first_abs();
         let end = n + self.total_lines();
         while n < end {
-            let Some((chars, _, last)) = self.logical_line(n) else { break };
+            let Some((mut chars, _, last)) = self.logical_line(n) else { break };
+            if self.cards_active() {
+                let mut row = (usize::MAX, None);
+                chars.retain(|(_, p)| {
+                    if row.0 != p.line {
+                        row = (p.line, self.visible_columns(p.line))
+                    }
+                    row.1.is_some_and(|(a, b)| (a..b).contains(&p.col))
+                })
+            }
             let hay: Vec<char> = chars.iter().map(|c| lower(c.0)).collect();
             let mut i = 0;
             while i + q.len() <= hay.len() {

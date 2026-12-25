@@ -1,13 +1,17 @@
 //! Un proceso en un PTY conectado a un `Terminal`. Lee y escribe en hilos propios.
+use crate::branches::Branches;
+use crate::git::head;
 use crate::input::KeyInput;
+use crate::shell;
 use crate::terminal::{Event, Terminal};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::mpsc::{channel, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 pub struct SessionOptions {
@@ -17,10 +21,12 @@ pub struct SessionOptions {
     pub cols: usize,
     pub rows: usize,
     pub scrollback: usize,
+    /// Tarjetas de comandos. Solo sin `command` y si el shell es compatible.
+    pub cards: bool,
 }
 impl Default for SessionOptions {
     fn default() -> Self {
-        SessionOptions { command: None, directory: None, environment: HashMap::new(), cols: 80, rows: 24, scrollback: 10_000 }
+        SessionOptions { command: None, directory: None, environment: HashMap::new(), cols: 80, rows: 24, scrollback: 10_000, cards: false }
     }
 }
 
@@ -41,6 +47,8 @@ pub struct Session {
     reaped: Mutex<bool>,
     closed: AtomicBool,
     writer: Mutex<Option<Sender<Vec<u8>>>>,
+    /// Lo pendiente de escribir, hasta que `run` lanza el hilo que lo envía.
+    queue: Mutex<Option<Receiver<Vec<u8>>>>,
 }
 
 pub fn home() -> String {
@@ -73,7 +81,7 @@ pub fn child_environment() -> HashMap<String, String> {
     for k in [
         "TERM_SESSION_ID", "COLUMNS", "LINES", "TERMCAP", "ITERM_SESSION_ID", "TERMINFO", "SHLVL", "NO_COLOR", "__CFBundleIdentifier",
         "GHOSTTY_RESOURCES_DIR", "GHOSTTY_BIN_DIR", "GHOSTTY_SHELL_FEATURES", "VTE_VERSION", "WINDOWID", "KITTY_WINDOW_ID",
-        "DESKTOP_STARTUP_ID", "XDG_ACTIVATION_TOKEN",
+        "DESKTOP_STARTUP_ID", "XDG_ACTIVATION_TOKEN", "ANTTERM_KEY", "ANTTERM_ENV", "ANTTERM_ZDOTDIR",
     ] {
         env.remove(k);
     }
@@ -141,15 +149,30 @@ fn poll<const N: usize>(fds: [(RawFd, i16); N], ms: i32) -> [i16; N] {
 
 impl Session {
     pub fn start(o: SessionOptions, handler: impl SessionHandler, configure: impl FnOnce(&mut Terminal)) -> io::Result<Arc<Session>> {
+        let s = Self::open(o, configure)?;
+        s.run(handler)?;
+        Ok(s)
+    }
+
+    /// Crea el proceso sin leer todavía su salida; `run` empieza a atenderlo.
+    pub fn open(o: SessionOptions, configure: impl FnOnce(&mut Terminal)) -> io::Result<Arc<Session>> {
         let mut terminal = Terminal::new(o.cols, o.rows, o.scrollback);
         configure(&mut terminal);
 
         // Sin comando: shell de inicio de sesión (argv[0] con guion).
         let shell = login_shell();
-        let args = o.command.unwrap_or_else(|| vec![format!("-{}", shell.rsplit('/').next().unwrap_or("sh"))]);
-        let path = if args[0].starts_with('-') { shell } else { args[0].clone() };
         let mut env = child_environment();
         env.extend(o.environment);
+        let launch = if o.cards && o.command.is_none() { shell::integrate(&shell, &env, &shell::cache_dir(&env)) } else { None };
+        let args = match launch {
+            Some(l) => {
+                env.extend(l.env);
+                terminal.enable_cards(l.key);
+                [vec![l.argv0], l.args].concat()
+            }
+            None => o.command.unwrap_or_else(|| vec![format!("-{}", shell.rsplit('/').next().unwrap_or("sh"))]),
+        };
+        let path = if args[0].starts_with('-') { shell } else { args[0].clone() };
         let c = |s: String| CString::new(s).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput));
         let argv = args.into_iter().map(c).collect::<io::Result<Vec<_>>>()?;
         let envp = env.into_iter().map(|(k, v)| c(format!("{k}={v}"))).collect::<io::Result<Vec<_>>>()?;
@@ -157,62 +180,97 @@ impl Session {
         let (pid, fd) = spawn(&c(path)?, &argv, &envp, &c(o.directory.unwrap_or_else(home))?, ws)?;
 
         let (tx, rx) = channel::<Vec<u8>>();
-        let s = Arc::new(Session {
+        Ok(Arc::new(Session {
             terminal: Mutex::new(terminal), waiting: AtomicUsize::new(0), fd, pid, reaped: Mutex::new(false),
             closed: AtomicBool::new(false), writer: Mutex::new(Some(tx)),
-        });
+            queue: Mutex::new(Some(rx)),
+        }))
+    }
+
+    /// Lanza los hilos de lectura, escritura y espera. Se llama una sola vez.
+    pub fn run(self: &Arc<Self>, handler: impl SessionHandler) -> io::Result<()> {
+        self.run_with(handler, head::current)
+    }
+    /// `lookup` busca la rama de una carpeta; las pruebas ponen la suya.
+    pub(crate) fn run_with(
+        self: &Arc<Self>, handler: impl SessionHandler, lookup: impl Fn(&Path) -> Option<String> + Send + 'static,
+    ) -> io::Result<()> {
+        let rx = self.queue.lock().unwrap().take().ok_or(io::ErrorKind::AlreadyExists)?;
         // En Linux un proceso en segundo plano puede retener el PTY tras salir el shell:
         // el lector termina cuando este hilo avisa, sin esperar a un EOF que quizá no llegue.
         let (exit_r, exit_w) = pipe()?;
         let (exit_tx, exit_rx) = channel();
-        let me = s.clone();
+        let me = self.clone();
         std::thread::Builder::new().name("pty-espera".into()).spawn(move || {
             let code = me.wait_child();
             let _ = exit_tx.send(code);
             drop(exit_w)
         })?;
-        let me = s.clone();
+        let me = self.clone();
         std::thread::Builder::new().name("pty-escritura".into()).spawn(move || {
             for bytes in rx {
                 me.write_all(&bytes)
             }
         })?;
-        let me = s.clone();
+        let me = self.clone();
         std::thread::Builder::new().name("pty-lectura".into()).spawn(move || {
-            me.read_loop(&handler, exit_r.as_raw_fd());
+            #[cfg(target_os = "macos")]
+            unsafe {
+                // Lo que se ve en pantalla depende de este hilo: misma prioridad que la interfaz.
+                libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+            }
+            me.read_loop(&handler, exit_r.as_raw_fd(), lookup);
             let code = exit_rx.recv().unwrap_or(-1);
+            me.with(|t| t.finish_cards());
             me.closed.store(true, Ordering::SeqCst);
             me.writer.lock().unwrap().take();
             handler.exit(code)
         })?;
-        Ok(s)
+        Ok(())
     }
 
     pub fn pid(&self) -> i32 {
         self.pid
     }
 
-    pub fn with<T>(&self, body: impl FnOnce(&mut Terminal) -> T) -> T {
+    pub fn lock(&self) -> MutexGuard<'_, Terminal> {
         self.waiting.fetch_add(1, Ordering::SeqCst);
-        let mut t = self.terminal.lock().unwrap();
+        let t = self.terminal.lock().unwrap();
         self.waiting.fetch_sub(1, Ordering::SeqCst);
-        body(&mut t)
+        t
+    }
+    pub fn with<T>(&self, body: impl FnOnce(&mut Terminal) -> T) -> T {
+        body(&mut self.lock())
     }
 
-    fn read_loop(&self, h: &impl SessionHandler, exited: RawFd) {
+    fn read_loop(&self, h: &impl SessionHandler, exited: RawFd, lookup: impl Fn(&Path) -> Option<String> + Send + 'static) {
+        let mut branches = Branches::new(lookup);
         let mut buf = vec![0u8; 1 << 16];
         let mut deadline: Option<Instant> = None;
+        // Falta mirar si el shell se quedó esperando sin avisar del final del comando.
+        let mut check = false;
         loop {
             // Tras la salida: se vacía lo pendiente, como mucho un segundo.
-            let [data, exit] = match deadline {
-                None => poll([(self.fd.as_raw_fd(), libc::POLLIN), (exited, libc::POLLIN)], -1),
+            let [data, exit, found] = match deadline {
+                None => poll([(self.fd.as_raw_fd(), libc::POLLIN), (exited, libc::POLLIN), (branches.fd(), libc::POLLIN)], if check { 100 } else { -1 }),
                 Some(d) if Instant::now() > d => return,
-                Some(_) => poll([(self.fd.as_raw_fd(), libc::POLLIN), (-1, 0)], 30),
+                Some(_) => poll([(self.fd.as_raw_fd(), libc::POLLIN), (-1, 0), (-1, 0)], 30),
             };
             if exit != 0 {
                 deadline = Some(Instant::now() + Duration::from_secs(1))
             }
+            if found != 0 {
+                let v = branches.found();
+                // Sin `any`: hay que guardarlas todas.
+                let changed = self.with(|t| v.into_iter().fold(false, |any, ((id, dir), b)| t.set_branch(id, &dir, b) || any));
+                if changed {
+                    h.output()
+                }
+            }
             if data == 0 {
+                if std::mem::take(&mut check) && self.shell_reads() && self.with(|t| t.shell_idle()) {
+                    h.output()
+                }
                 if deadline.is_some() && exit == 0 {
                     return;
                 }
@@ -232,12 +290,14 @@ impl Session {
             while self.waiting.load(Ordering::SeqCst) > 0 {
                 std::thread::yield_now()
             }
-            let (events, responses) = {
+            let (events, responses, lookups, running) = {
                 let mut t = self.terminal.lock().unwrap();
                 t.feed(&buf[..n as usize]);
-                (t.take_events(), t.take_responses())
+                (t.take_events(), t.take_responses(), t.take_lookups(), t.is_running())
             };
+            check = running;
             self.write(responses);
+            branches.request(lookups);
             for e in events {
                 h.event(e)
             }
@@ -316,6 +376,11 @@ impl Session {
     /// Hay un programa en primer plano distinto del shell.
     pub fn is_busy(&self) -> bool {
         self.foreground().is_some_and(|p| p != self.pid)
+    }
+    /// El propio shell está leyendo teclas: al ejecutar un programa u orden, el terminal vuelve al modo normal.
+    fn shell_reads(&self) -> bool {
+        let mut t: libc::termios = unsafe { std::mem::zeroed() };
+        self.foreground() == Some(self.pid) && unsafe { libc::tcgetattr(self.fd.as_raw_fd(), &mut t) } == 0 && t.c_lflag & libc::ICANON == 0
     }
     pub fn working_directory(&self) -> Option<String> {
         let reaped = self.reaped.lock().unwrap();

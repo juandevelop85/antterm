@@ -350,3 +350,51 @@ fn create_uses_literal_arguments() {
     let want = "pr|create|--head|f|--base|main|--title|Hola $(rm) \"x\"|--body-file|-|--draft|línea 1\nlínea 2";
     assert_eq!(std::fs::read_to_string(log).unwrap(), want);
 }
+#[test]
+fn rama_en_worktree_y_head_separado() {
+    use head::current;
+    let b = Sandbox::new();
+    let work = Path::new(&b.work);
+    let sub = work.join("a/b");
+    std::fs::create_dir_all(&sub).unwrap();
+    assert_eq!(current(work).as_deref(), Some("main")); // aún sin commits
+    b.commit("uno");
+    b.git(&["switch", "-qc", "función/ñ"]);
+    assert_eq!((current(work), current(&sub)), (Some("función/ñ".into()), Some("función/ñ".into())));
+    let tree = b.dir.join("otro árbol");
+    b.git(&["worktree", "add", "-q", "-b", "otra", tree.to_str().unwrap()]);
+    assert_eq!((current(&tree).as_deref(), current(work).as_deref()), (Some("otra"), Some("función/ñ")));
+    b.git(&["checkout", "-q", "--detach"]);
+    assert_eq!(current(work).unwrap(), b.git(&["rev-parse", "HEAD"])[..7]);
+    // Enlace a una carpeta de dentro del repositorio.
+    std::os::unix::fs::symlink(&sub, b.dir.join("enlace")).unwrap();
+    assert_eq!(current(&b.dir.join("enlace")), current(work));
+    // Submódulo: `gitdir:` relativo.
+    let entry = std::fs::read_dir(work.join(".git/worktrees")).unwrap().next().unwrap().unwrap().file_name();
+    std::fs::write(sub.join(".git"), format!("gitdir: ../../.git/worktrees/{}\n", entry.to_str().unwrap())).unwrap();
+    assert_eq!(current(&sub).as_deref(), Some("otra"));
+}
+#[test]
+fn rama_sin_repositorio_valido() {
+    use head::current;
+    let b = Sandbox::new();
+    let work = Path::new(&b.work);
+    assert_eq!((current(&b.dir), current(&work.join("no existe")), current(Path::new("a\0b")), current(Path::new(""))), (None, None, None, None));
+    // Una carpeta `.git` vacía no es un repositorio; un archivo roto corta la búsqueda, como en git.
+    let sub = work.join("sub");
+    std::fs::create_dir_all(sub.join(".git")).unwrap();
+    assert_eq!(current(&sub).as_deref(), Some("main"));
+    std::fs::remove_dir(sub.join(".git")).unwrap();
+    std::fs::write(sub.join(".git"), "gitdir: /no/existe\n").unwrap();
+    assert_eq!(current(&sub), None);
+    let head = work.join(".git/HEAD");
+    for bad in [&b""[..], b"\xff\xfe", b"ref: ", b"abc", b"no es un hash", b"ref: refs/heads/.invalid"] {
+        std::fs::write(&head, bad).unwrap();
+        assert_eq!(current(work), None, "{bad:?}");
+    }
+    // Una tubería sin nadie al otro lado no bloquea.
+    std::fs::remove_file(&head).unwrap();
+    let path = std::ffi::CString::new(head.to_str().unwrap()).unwrap();
+    assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0);
+    assert_eq!(current(work), None)
+}

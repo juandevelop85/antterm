@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Genera UnicodeTables.swift (anchuras) y BoxTable.swift (trazos) con unicodedata."""
+"""Genera las anchuras de rust/core/src/unicode_tables.rs y los trazos de BoxTable.swift con unicodedata."""
 import unicodedata as u, re, os
 root = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "Sources")
 
@@ -23,11 +23,16 @@ def fmt(v):
     s = ["0x%X" % x for x in v]
     return ",\n".join("    " + ", ".join(s[i:i+12]) for i in range(0, len(s), 12))
 
-with open(root + "/TerminalCore/UnicodeTables.swift", "w") as f:
-    f.write(f"// Generado por Tools/gen_unicode.py a partir de Unicode {u.unidata_version}. No editar.\n"
-            "// Pares [inicio, fin] inclusivos.\n")
-    f.write("let zeroWidthRanges: [UInt32] = [\n" + fmt(ranges(0)) + "\n]\n")
-    f.write("let wideRanges: [UInt32] = [\n" + fmt(ranges(2)) + "\n]\n")
+def table(name, v):
+    p = ["(0x%x, 0x%x)" % x for x in zip(v[::2], v[1::2])]
+    return "#[rustfmt::skip]\npub const %s: &[(u32, u32)] = &[\n" % name + "".join("    " + ", ".join(p[i:i+6]) + ",\n" for i in range(0, len(p), 6)) + "];\n"
+
+# Las tablas de emoji del mismo archivo salen de Tools/gen_emoji.swift y se conservan.
+path = root + "/../rust/core/src/unicode_tables.rs"
+emoji = open(path).read(); emoji = emoji[emoji.index("#[rustfmt::skip]\npub const EMOJI:"):]
+with open(path, "w") as f:
+    f.write("// Anchuras: Tools/gen_unicode.py. Emoji: Tools/gen_emoji.swift. No editar.\n"
+            + table("ZERO_WIDTH", ranges(0)) + table("WIDE", ranges(2)) + emoji)
 
 # Trazos: 2 bits por brazo (arriba, derecha, abajo, izquierda); 1 fino, 2 grueso, 3 doble.
 SHIFT = {"UP": [0], "RIGHT": [2], "DOWN": [4], "LEFT": [6], "VERTICAL": [0, 4], "HORIZONTAL": [2, 6]}

@@ -32,6 +32,11 @@
 # command = /usr/bin/fish -l
 # working-directory = ~
 
+# Tarjetas de comandos: cada comando con su salida, su resultado y botones para copiar o repetir. Ctrl+Mayús+↑ y ↓ pasan de una a otra;
+# donde no hay tarjetas, esas teclas llegan al programa.
+# Con zsh, bash 4.4 o posterior o fish 4, sin `command` y, en zsh y bash, sin una trampa DEBUG. Con false, la vista clásica.
+# command-cards = true
+
 # git-panel: auto (aparece al entrar en un repositorio) o hidden (solo con Ctrl+Mayús+G)
 # git-panel = auto
 # git-panel-width = 360
@@ -40,3 +45,4 @@
 
 # keybind = ctrl+alt+e=equalize_splits
 # keybind = ctrl+shift+k=unbind
+# keybind = ctrl+alt+p=previous_command

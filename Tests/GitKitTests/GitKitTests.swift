@@ -159,9 +159,17 @@ private extension Sandbox {
         #expect(RemoteHost("git@gitlab.com:g/s/app.git")?.newRequestURL(branch: "x", base: "main")?.absoluteString.contains("/g/s/app/-/merge_requests/new?") == true)
         #expect(RemoteHost("/tmp/remoto.git") == nil && RemoteHost("file:///tmp/a/b.git") == nil)
     }
-    @Test func parsing() {
+    @Test func currentReadsChecks() throws {
         let j = #"{"number":7,"title":"T","state":"OPEN","url":"https://x","isDraft":true,"baseRefName":"main","reviewDecision":"APPROVED","statusCheckRollup":[{"status":"COMPLETED","conclusion":"SUCCESS"},{"status":"IN_PROGRESS","conclusion":""},{"state":"FAILURE"}]}"#
-        let p = PullRequest.parse(Data(j.utf8)); #expect(p?.number == 7 && p?.passed == 1 && p?.pending == 1 && p?.failed == 1 && p?.isDraft == true)
+        let s = try Sandbox(), fake = s.dir + "/gh"
+        func answer(_ script: String) throws { try "#!/bin/sh\n\(script)\n".write(toFile: fake, atomically: true, encoding: .utf8); chmod(fake, 0o755) }
+        let old = GitHubCLI.path; GitHubCLI.path = fake; defer { GitHubCLI.path = old }
+        try answer("cat <<'FIN'\n\(j)\nFIN")
+        guard case .found(let p) = GitHubCLI.current(s.repo, branch: "f") else { Issue.record("sin PR"); return }
+        #expect(p.number == 7 && p.title == "T" && p.state == "OPEN" && p.url == "https://x" && p.base == "main" && p.review == "APPROVED")
+        #expect(p.passed == 1 && p.pending == 1 && p.failed == 1 && p.isDraft)
+        try answer("echo 'no pull requests found for branch' >&2; exit 1"); #expect(GitHubCLI.current(s.repo, branch: "f") == .none)
+        try answer("echo 'sin sesión' >&2; exit 1"); #expect(GitHubCLI.current(s.repo, branch: "f") == .failed("sin sesión"))
     }
     /// `gh` simulado: comprueba los argumentos exactos sin tocar GitHub.
     @Test func createUsesLiteralArguments() throws {

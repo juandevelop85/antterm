@@ -131,9 +131,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
         for i in items { m.addItem(i.map { item($0.0, $0.1, c) } ?? .separator()) }
         return m
     }
-    static func contextMenu(_ c: Config) -> NSMenu {
-        menu("", [("Copiar", "copy_to_clipboard"), ("Pegar", "paste_from_clipboard"), nil, ("Dividir a la derecha", "new_split:right"), ("Dividir abajo", "new_split:down"), nil,
+    /// `card`: acciones de la tarjeta sobre la que se abre.
+    static func contextMenu(_ c: Config, card: [NSMenuItem] = []) -> NSMenu {
+        let m = menu("", [("Copiar", "copy_to_clipboard"), ("Pegar", "paste_from_clipboard"), nil, ("Dividir a la derecha", "new_split:right"), ("Dividir abajo", "new_split:down"), nil,
                   ("Limpiar", "clear_screen"), ("Reiniciar terminal", "reset"), nil, ("Cerrar panel", "close_surface")], c)
+        if !card.isEmpty { for (i, item) in ([.separator()] + card).enumerated() { m.insertItem(item, at: 2 + i) } }
+        return m
     }
     private func buildMenus() {
         let c = config, main = NSMenu()

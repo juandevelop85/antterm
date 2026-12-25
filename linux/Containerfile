@@ -1,5 +1,5 @@
 # Entorno para compilar y probar antTerm en Linux. No forma parte de la app.
 FROM docker.io/library/rust:slim
 RUN apt-get update -qq && apt-get install -y -qq --no-install-recommends \
-      libgtk-4-dev pkg-config git vim less fonts-dejavu sway grim wtype \
+      libgtk-4-dev pkg-config git vim less fonts-dejavu sway grim wtype zsh fish \
  && rm -rf /var/lib/apt/lists/*

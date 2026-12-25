@@ -37,6 +37,7 @@ impl Terminal {
             }
             i += 1
         }
+        self.settle_view()
     }
 
     fn ground(&mut self, b: u8) {
@@ -92,7 +93,7 @@ impl Terminal {
     fn begin_string(&mut self, s: ParserState) {
         self.state = s;
         self.string.clear();
-        self.string_overflow = false
+        (self.string_overflow, self.string_dropped) = (false, false)
     }
 
     fn step(&mut self, b: u8) {
@@ -199,6 +200,8 @@ impl Terminal {
                     self.dispatch_osc("\x07")
                 } else if b >= 0x20 {
                     self.collect(b)
+                } else {
+                    self.string_dropped = true
                 }
             }
             Dcs => self.collect(b),
@@ -229,6 +232,7 @@ impl Terminal {
             (b'#', b'8') => {
                 // DECALN
                 (self.top, self.bottom, self.left, self.right) = (0, self.rows - 1, 0, self.cols - 1);
+                self.touch(0);
                 for l in &mut self.lines {
                     l.wrapped = false;
                     l.cells.fill(Cell { cp: 'E' as u32, ..Cell::default() })
@@ -584,7 +588,10 @@ impl Terminal {
                     self.restore_cursor()
                 }
             }
-            2004 => self.modes.bracketed_paste = on,
+            2004 => {
+                self.modes.bracketed_paste = on;
+                if on { self.input_started() } else { self.input_stopped() }
+            }
             2026 => self.set_sync(on),
             2031 => self.modes.color_scheme_reports = on,
             2048 => {
@@ -658,6 +665,7 @@ impl Terminal {
             }
             7 => {
                 if let Some(p) = arg.strip_prefix("file://").and_then(|r| r.find('/').map(|i| percent_decode(&r[i..]))) {
+                    self.cards.directory.clone_from(&p);
                     self.emit(Event::WorkingDirectory(p))
                 }
             }
@@ -716,6 +724,7 @@ impl Terminal {
                 }
                 self.emit(Event::ColorsChanged)
             }
+            133 => self.shell_mark(arg, self.string_dropped),
             _ => {}
         }
     }

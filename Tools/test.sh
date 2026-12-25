@@ -1,8 +1,11 @@
 #!/bin/bash
-# Pruebas del núcleo y de PTY. Argumentos extra pasan a `swift test` (p. ej. --filter PTYTests).
+# Pruebas del motor (Rust) y de la app a través de él (Swift).
+# Con argumentos solo ejecuta `swift test` con ellos (p. ej. --filter PTYTests).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source Tools/env.sh
+engine
+if [[ $# == 0 ]]; then engine_tests; fi
 FW=/Library/Developer/CommandLineTools/Library/Developer/Frameworks
 LIB=/Library/Developer/CommandLineTools/Library/Developer/usr/lib
 if [[ "$(xcode-select -p)" == *CommandLineTools* && -d $FW/Testing.framework ]]; then

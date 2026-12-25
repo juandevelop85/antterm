@@ -16,6 +16,8 @@ pub const WIDE_HEAD: u16 = 1 << 8;
 pub const SPACER: u16 = 1 << 9;
 /// Hueco al final de línea porque el carácter ancho no cabía.
 pub const SPACER_HEAD: u16 = 1 << 13;
+/// Lo añadió zsh a una salida sin salto final: no se copia con ella.
+pub(crate) const EOL_MARK: u16 = 1 << 14;
 const UL_SHIFT: u16 = 10;
 const UL_MASK: u16 = 7 << UL_SHIFT;
 
@@ -30,6 +32,7 @@ pub const fn rgb(r: u32, g: u32, b: u32) -> u32 {
 const CLUSTER: u32 = 0x8000_0000;
 
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+#[repr(C)]
 pub struct Cell {
     /// Escalar Unicode, 0 si está vacía, o `CLUSTER | índice` en la tabla de grafemas.
     pub cp: u32,
@@ -182,6 +185,10 @@ impl Scrollback {
     pub fn get(&self, i: usize) -> &Line {
         let j = self.head + i;
         &self.storage[if j >= self.storage.len() { j - self.storage.len() } else { j }]
+    }
+    pub fn get_mut(&mut self, i: usize) -> &mut Line {
+        let (j, n) = (self.head + i, self.storage.len());
+        &mut self.storage[if j >= n { j - n } else { j }]
     }
     pub fn clear(&mut self) {
         self.dropped += self.storage.len();

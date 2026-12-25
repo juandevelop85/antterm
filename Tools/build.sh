@@ -3,6 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 source Tools/env.sh
+engine
 limit 600 swift build "${FLAGS[@]}" -c release --product antTerm
 if [[ ! -f Resources/antTerm.icns ]]; then
   T=.build/icon; mkdir -p $T/antTerm.iconset

@@ -143,6 +143,9 @@ fn main() -> glib::ExitCode {
         eprintln!("antterm: {e}\n\n{HELP}");
         return glib::ExitCode::from(2);
     }
+    if smoke.is_some() {
+        smoke::prepare()
+    }
     git::set_trash(|p| gio::File::for_path(p).trash(gio::Cancellable::NONE).map_err(|e| e.message().to_string()));
     glib::set_application_name("antTerm");
 
@@ -153,9 +156,10 @@ fn main() -> glib::ExitCode {
     let gtk = gtk::Application::new(Some("dev.antterm.app"), flags);
     let app = Rc::new(App { gtk: gtk.clone(), config: RefCell::default(), windows: RefCell::default() });
 
-    let a = app.clone();
+    let (a, testing) = (app.clone(), smoke.is_some());
     gtk.connect_startup(move |g| {
-        a.config.replace(Rc::new(Config::load()));
+        // La prueba interna empieza en la vista clásica; las tarjetas tienen su parte.
+        a.config.replace(Rc::new(if testing { Config { command_cards: false, ..Config::default() } } else { Config::load() }));
         let me = Rc::downgrade(&a);
         ui::watch_appearance(g, move || {
             if let Some(a) = me.upgrade() {

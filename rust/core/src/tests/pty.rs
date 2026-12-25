@@ -1,26 +1,28 @@
 //! Programas reales dentro de un PTY real.
 use crate::input::CTRL;
 use crate::*;
+use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-struct Exit(Mutex<Sender<i32>>);
+pub(super) struct Exit(pub Mutex<Sender<i32>>);
 impl SessionHandler for Exit {
     fn exit(&self, code: i32) {
         let _ = self.0.lock().unwrap().send(code);
     }
 }
-struct Harness {
-    s: Arc<Session>,
-    exit: Receiver<i32>,
+pub(super) struct Harness {
+    pub s: Arc<Session>,
+    pub exit: Receiver<i32>,
 }
 impl Drop for Harness {
     fn drop(&mut self) {
         self.s.terminate()
     }
 }
-const LANG: &str = if cfg!(target_os = "macos") { "en_US.UTF-8" } else { "C.UTF-8" };
+pub(super) const LANG: &str = if cfg!(target_os = "macos") { "en_US.UTF-8" } else { "C.UTF-8" };
 fn start(cmd: &[&str]) -> Harness {
     let (tx, exit) = channel();
     let mut o = SessionOptions { command: Some(cmd.iter().map(|s| s.to_string()).collect()), directory: Some("/tmp".into()), ..Default::default() };
@@ -35,26 +37,26 @@ fn shell() -> Harness {
     h
 }
 impl Harness {
-    fn wait(&self, what: &str, cond: impl Fn(&Terminal) -> bool) {
+    pub fn wait(&self, what: &str, cond: impl Fn(&Terminal) -> bool) {
         let end = Instant::now() + Duration::from_secs(8);
         while !self.s.with(|t| cond(t)) {
             assert!(Instant::now() < end, "Tiempo agotado: {what}\n{}", self.screen());
             std::thread::sleep(Duration::from_millis(10))
         }
     }
-    fn screen(&self) -> String {
+    pub fn screen(&self) -> String {
         self.s.with(|t| t.screen_text())
     }
-    fn text(&self, s: &str) {
+    pub fn text(&self, s: &str) {
         self.wait(s, |t| t.screen_text().contains(s))
     }
-    fn write(&self, s: &str) {
+    pub fn write(&self, s: &str) {
         self.s.write(s.as_bytes().to_vec())
     }
-    fn key(&self, k: Key, m: u8) {
+    pub fn key(&self, k: Key, m: u8) {
         self.s.send(&KeyInput::new(k, m))
     }
-    fn code(&self) -> i32 {
+    pub fn code(&self) -> i32 {
         self.exit.recv_timeout(Duration::from_secs(8)).expect("no terminó")
     }
 }
@@ -229,4 +231,148 @@ fn ui_lock_is_not_starved() {
         std::thread::sleep(Duration::from_millis(2))
     }
     assert!(worst < Duration::from_millis(60), "peor espera: {worst:?}");
+}
+struct Count(Arc<AtomicUsize>, Mutex<Sender<i32>>);
+impl SessionHandler for Count {
+    fn output(&self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+    fn exit(&self, code: i32) {
+        let _ = self.1.lock().unwrap().send(code);
+    }
+}
+/// Un guion de `sh` con tarjetas. Devuelve también cuántas veces se avisó de salida nueva.
+fn cards(script: &str, lookup: impl Fn(&Path) -> Option<String> + Send + 'static) -> (Harness, Arc<AtomicUsize>) {
+    let (tx, exit) = channel();
+    // p carpeta: prompt. c: ejecuta x. d: termina.
+    let script = format!(
+        r"stty -echo
+p() {{ printf '\033]7;file://mac%s\007\033]133;A;k=c\007$ \033]133;B;k=c\007' $1; }}
+c() {{ printf 'x\r\n\033]133;C;k=c;cmd=x\007'; }}
+d() {{ printf '\033]133;D;k=c;e=0\007'; }}
+{script}"
+    );
+    let o = SessionOptions { command: Some(["/bin/sh", "-c", &script].map(String::from).into()), ..Default::default() };
+    let s = Session::open(o, |t| {
+        t.enable_cards("c".into());
+        t.set_cards_visible(true)
+    });
+    let (s, n) = (s.unwrap(), Arc::new(AtomicUsize::new(0)));
+    s.run_with(Count(n.clone(), Mutex::new(tx)), lookup).unwrap();
+    (Harness { s, exit }, n)
+}
+fn branches(h: &Harness) -> Vec<Option<String>> {
+    h.s.with(|t| t.cards().filter(|c| c.command.is_some()).map(|c| c.branch.clone()).collect())
+}
+fn name(p: &Path) -> Option<String> {
+    Some(p.file_name()?.to_str()?.into())
+}
+/// Cada tarjeta enseña la rama en la que empezó, aunque el comando la cambie.
+#[test]
+fn rama_de_cada_tarjeta() {
+    let dir = std::env::temp_dir().join(format!("ant-rama-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join(".git")).unwrap();
+    std::fs::write(dir.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let d = dir.to_str().unwrap();
+    let (h, _) = cards(&format!("p {d}; read x; echo 'ref: refs/heads/otra' > {d}/.git/HEAD; c; d; p {d}; c; d; p /no/existe; c; echo fin; sleep 5"), crate::git::head::current);
+    h.wait("primera rama", |t| t.cards().any(|c| c.branch.as_deref() == Some("main")));
+    h.write("\n");
+    h.text("fin");
+    h.wait("segunda rama", |t| t.cards().any(|c| c.branch.as_deref() == Some("otra")));
+    assert_eq!(branches(&h), [Some("main".into()), Some("otra".into()), None]);
+    std::fs::remove_dir_all(&dir).unwrap()
+}
+#[test]
+fn rama_lenta_no_retrasa_la_salida() {
+    let (open, gate) = channel::<()>();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let log = calls.clone();
+    let (h, outputs) = cards("p /lenta; c; echo uno; read x; d; i=0; while [ $i -lt 60 ]; do i=$((i+1)); p /r$i; c; d; done; p /ultima; c; echo fin; sleep 5", move |p| {
+        log.lock().unwrap().push(std::thread::current().id());
+        if p == Path::new("/lenta") {
+            gate.recv().ok()?;
+        }
+        name(p)
+    });
+    h.text("uno");
+    h.write("\n");
+    h.text("fin");
+    // Todo salió con la búsqueda aún parada, y sin más salida no hay más avisos.
+    assert!(calls.lock().unwrap().len() == 1 && branches(&h).iter().all(|b| b.is_none()));
+    std::thread::sleep(Duration::from_millis(150));
+    let before = outputs.load(Ordering::SeqCst);
+    open.send(()).unwrap();
+    h.wait("última rama", |t| t.cards().next_back().unwrap().branch.as_deref() == Some("ultima"));
+    let end = Instant::now() + Duration::from_secs(2);
+    while outputs.load(Ordering::SeqCst) == before {
+        assert!(Instant::now() < end, "el resultado tardío no avisó");
+        std::thread::sleep(Duration::from_millis(5))
+    }
+    h.s.with(|t| assert!(t.cards().all(|c| c.branch.as_ref().is_none_or(|b| format!("/{b}") == c.directory))));
+    assert_eq!(branches(&h)[0].as_deref(), Some("lenta"));
+    let calls = calls.lock().unwrap();
+    assert!(calls.len() <= 20 && calls.iter().all(|id| *id == calls[0]), "{}", calls.len())
+}
+#[test]
+fn rama_atascada_no_retiene_la_sesion() {
+    let (open, gate) = channel::<()>();
+    let (alive, ended) = channel::<()>();
+    // Sin esperar a que empiece, el shell podría acabar antes y no habría nada atascado.
+    let (h, _) = cards("p /lenta; c; echo uno; read x; exit 3", move |_| {
+        let _ = alive.send(());
+        gate.recv().ok()?;
+        None
+    });
+    h.text("uno");
+    ended.recv_timeout(Duration::from_secs(8)).unwrap();
+    h.write("\n");
+    assert_eq!(h.code(), 3);
+    let s = Arc::downgrade(&h.s);
+    drop(h);
+    let end = Instant::now() + Duration::from_secs(4);
+    while s.strong_count() > 0 {
+        assert!(Instant::now() < end, "algo retiene la sesión");
+        std::thread::sleep(Duration::from_millis(10))
+    }
+    // Al soltarse la búsqueda, su hilo termina.
+    open.send(()).unwrap();
+    assert_eq!(ended.recv_timeout(Duration::from_secs(4)), Err(std::sync::mpsc::RecvTimeoutError::Disconnected))
+}
+/// La app de Mac no ignora SIGPIPE: avisar a un lector que ya cerró la mataría. Se prueba en otro proceso.
+#[test]
+fn cerrar_durante_una_busqueda_no_mata_la_app() {
+    const CHILD: &str = "ANT_PRUEBA_SIGPIPE";
+    if std::env::var_os(CHILD).is_none() {
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "tests::pty::cerrar_durante_una_busqueda_no_mata_la_app"])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "{}\n{}", out.status, String::from_utf8_lossy(&out.stdout));
+        assert!(String::from_utf8_lossy(&out.stdout).contains("1 passed"));
+        return;
+    }
+    unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
+    let open = || (0..1024).filter(|fd| unsafe { libc::fcntl(*fd, libc::F_GETFD) } >= 0).count();
+    let before = open();
+    let runs = Arc::new(AtomicUsize::new(0));
+    for i in 0..5000 {
+        let n = runs.clone();
+        let mut b = crate::branches::Branches::new(move |p: &Path| {
+            n.fetch_add(1, Ordering::SeqCst);
+            name(p)
+        });
+        b.request(vec![(i, "/a".into())]);
+        // Se cierra en momentos distintos de la búsqueda.
+        for _ in 0..i % 50 * 40 {
+            std::hint::spin_loop()
+        }
+    }
+    // Los hilos terminan y sueltan sus descriptores.
+    let end = Instant::now() + Duration::from_secs(5);
+    while open() > before || Arc::strong_count(&runs) > 1 {
+        assert!(Instant::now() < end, "quedan {} descriptores y {} hilos", open() - before, Arc::strong_count(&runs) - 1);
+        std::thread::sleep(Duration::from_millis(5))
+    }
+    assert!(runs.load(Ordering::SeqCst) > 0)
 }

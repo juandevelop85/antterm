@@ -419,6 +419,16 @@ fn config_parsing() {
     assert!(bind("shift+ctrl+t") == Some("new_window") && bind("ctrl+tab").is_none() && bind("cmd+=") == Some("reset_font_size"));
 }
 #[test]
+fn config_command_cards() {
+    assert!(Config::default().command_cards && Config::parse("command-cards =").command_cards);
+    let c = Config::parse("command-cards = false\nkeybind = f5=previous_command\nkeybind = f6=next_command");
+    assert!(c.errors.is_empty() && !c.command_cards, "{:?}", c.errors);
+    assert_eq!(Config::parse("command-cards = quizá").errors.len(), 1);
+    let mods = if cfg!(target_os = "macos") { "cmd" } else { "ctrl+shift" };
+    let bind = |k| c.keybinds.get(&KeyTrigger::parse(&format!("{mods}+{k}")).unwrap()).map(|s| s.as_str());
+    assert_eq!((bind("up"), bind("down")), (Some("previous_command"), Some("next_command")))
+}
+#[test]
 fn config_errors_are_reported_and_ignored() {
     let c = Config::parse("font-size = grande\nfoo = 1\ntheme = nope\nkeybind = cmd+x=volar\nsin igual");
     assert!(c.errors.len() == 5 && c.font_size == Config::default().font_size);
