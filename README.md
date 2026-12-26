@@ -14,7 +14,7 @@ Lo que sigue describe la app de macOS; [antTerm en Linux](#antterm-en-linux) rec
 ## Por qué Rust y Swift
 
 - **Motor en Rust:** emulador, PTY, configuración y Git se escriben una sola vez para los dos sistemas. En las mediciones fue tan rápido o más que el motor anterior en Swift.
-- **Interfaz de macOS en Swift:** acceso directo a AppKit, Metal y CoreText, con pestañas nativas, teclas muertas/IME y menús sin capas intermedias.
+- **Interfaz de macOS en Swift:** acceso directo a AppKit, Metal y CoreText, con teclas muertas/IME y menús sin capas intermedias.
 
 ## Compilar y ejecutar
 
@@ -42,7 +42,7 @@ La firma es ad hoc: sirve para este Mac, no para distribuir la app. Los scripts 
 - **Unicode:** caracteres anchos, acentos combinados, emoji ZWJ, banderas y tonos de piel. Marcos, bloques, braille y Powerline se dibujan a medida.
 - **Programas interactivos:** ratón (X10, 1000/1002/1003, SGR, píxeles), pegado delimitado, foco, salida sincronizada, protocolo de teclado Kitty (parcial), hipervínculos OSC 8, colores OSC 4/10/11/12 y copia OSC 52.
 - **Historial:** 10 000 líneas por defecto, recomposición al cambiar el ancho y búsqueda.
-- **Interfaz:** ventanas, pestañas nativas, divisiones anidadas y redimensionables, ampliar panel, arrastrar archivos, copiar/pegar, selección por palabra, línea o rectángulo (⌥).
+- **Interfaz:** ventanas, [pestañas](#pestañas) que se fijan, colorean y renombran, divisiones anidadas y redimensionables, ampliar panel, arrastrar archivos, copiar/pegar, selección por palabra, línea o rectángulo (⌥).
 
 ### Tarjetas de comandos
 
@@ -89,6 +89,22 @@ En fish, además:
 - Las tarjetas dependen de las marcas que fish 4 envía por su cuenta al dibujar el prompt. Si una versión no las envía, se usa la vista clásica.
 - «Repetir» puede quedar desactivado en un prompt cuya última línea cambia mientras se ve, como los que consultan Git aparte. Vuelve con el primero que no cambie.
 - Lo que escriban tus funciones de los eventos `fish_prompt` y `fish_postexec` cuenta como salida del comando anterior.
+
+### Pestañas
+
+La barra va arriba, a la izquierda o a la derecha: Visualización ▸ Pestañas, o `tab-position = top | left | right`. Arriba solo aparece si hace falta; en vertical está siempre y su borde se arrastra (`tab-bar-width` es el ancho inicial).
+
+- **Nombre:** doble clic en la pestaña. Intro guarda, Escape cancela y vacío recupera el título automático.
+- **Color y fijar:** clic derecho en la pestaña, o el menú Ventana. Los ocho colores salen del tema.
+- **Orden:** arrastrando. Las fijadas van siempre primero.
+
+Las fijadas vuelven al abrir antTerm, con su nombre, su color y un shell nuevo en su carpeta. Cerrar la ventana o la app no las olvida; soltarlas, cerrar la pestaña (pide confirmación) o terminar su shell, sí. Si su carpeta no está (un disco sin montar), el shell se abre en `working-directory` o en la personal y se sigue recordando la original hasta que te muevas a otra. Si su shell falla al abrir, sigue guardada. Se guardan en `~/.local/state/antterm/tabs`, o en `$XDG_STATE_HOME/antterm/tabs`.
+
+Elegir la posición en el menú cambia solo esa línea de tu configuración. Si el archivo es de solo lectura, se aplica en esa sesión y te avisa. Las acciones `rename_tab`, `toggle_tab_pin`, `tab_color:red` (o `none`) y `tab_position:left` no tienen atajo; puedes ponérselo:
+
+```ini
+keybind = cmd+shift+r=rename_tab
+```
 
 ### Panel Git
 
@@ -167,13 +183,13 @@ El panel Git ejecuta el `git` instalado en una cola aparte, sin pasar por un she
 Tools/test.sh
 ```
 
-Primero pasa las 210 pruebas del motor en Rust que corresponden a macOS, tarjetas incluidas, y después 86 en Swift, que lo recorren entero a través de los envoltorios: secuencias VT, Unicode, historial, entrada, configuración, divisiones, entrada aleatoria y Git (repositorios temporales con remotos en disco). Catorce de las de Swift ejecutan procesos en PTY reales, entre ellos zsh, vim, Neovim, less, top y curses. La de Neovim se omite si no está en `/opt/homebrew/bin`; la de curses necesita `python3`.
+Primero pasa las 220 pruebas del motor en Rust que corresponden a macOS, tarjetas incluidas, y después 89 en Swift, que lo recorren entero a través de los envoltorios: secuencias VT, Unicode, historial, entrada, configuración, divisiones, entrada aleatoria y Git (repositorios temporales con remotos en disco). Catorce de las de Swift ejecutan procesos en PTY reales, entre ellos zsh, vim, Neovim, less, top y curses. La de Neovim se omite si no está en `/opt/homebrew/bin`; la de curses necesita `python3`.
 
 ```bash
 build/antTerm.app/Contents/MacOS/antTerm --smoke-test /tmp/ant-humo
 ```
 
-La prueba de humo abre la app real durante unos segundos y hace 227 comprobaciones con eventos de teclado y ratón: comandos, tarjetas, Ctrl+C, copiar/pegar, búsqueda, vim, redimensionado, divisiones, pestañas y panel Git. La parte de PR usa un `gh` simulado; no se ha creado ninguna PR real. Guarda capturas del render y usa un portapapeles privado. Los eventos son sintéticos: no sustituye a usarla a mano, sobre todo con IME, varios monitores o pantalla completa.
+La prueba de humo abre la app real durante unos segundos y hace 276 comprobaciones con eventos de teclado y ratón: comandos, tarjetas, Ctrl+C, copiar/pegar, búsqueda, vim, redimensionado, divisiones, pestañas y panel Git. La parte de PR usa un `gh` simulado; no se ha creado ninguna PR real. Guarda capturas del render y usa un portapapeles privado. Los eventos son sintéticos: no sustituye a usarla a mano, sobre todo con IME, varios monitores o pantalla completa.
 
 Última medición de referencia (M3 Pro): `seq 1 400000` en 0,5 s. Preparar un fotograma de 100×60 con 10 tarjetas cuesta 0,026 ms de CPU con líneas cortas, como las de `seq`, y de 0,045 a 0,050 ms con líneas largas, como las de `ls -l`. No se ha comparado con Ghostty.
 
@@ -196,13 +212,14 @@ Además:
 - OSC 52 permite copiar, pero no leer el portapapeles.
 - Los atajos con `[` y `]` no son accesibles en algunos teclados, como el español; usa ⌃Tab y ⌘⌥ flechas o reasígnalos.
 - El panel Git no prepara fragmentos sueltos de un archivo, no edita conflictos ni hace rebase interactivo, y no gestiona submódulos. Las claves SSH con contraseña deben estar en el agente. Un filtro `clean` definido en `.git/config` sí puede ejecutarse al leer el estado, como con `git status`.
+- De una pestaña fijada no vuelven los programas ni las divisiones. Las pestañas no se pueden sacar a otra ventana. Con dos copias de la app abiertas a la vez, vale lo último que guarde cualquiera de ellas.
 - El panel sigue el directorio del shell, no el de programas o sesiones SSH que ejecutes dentro.
 - El árbol de divisiones es lo único del motor que sigue escrito dos veces (Swift y Rust): en cada sistema organiza vistas de su propia interfaz.
 - La búsqueda y la recomposición recorren todo el historial: con límites muy altos se notarán.
 
 ## antTerm en Linux
 
-Una app GTK 4 sobre el mismo motor: mismas funciones, con las [tarjetas de comandos](#tarjetas-de-comandos), mismo panel Git y el mismo formato de configuración.
+Una app GTK 4 sobre el mismo motor: mismas funciones, con las [pestañas](#pestañas) (en el menú de la ventana y con clic derecho), las [tarjetas de comandos](#tarjetas-de-comandos), mismo panel Git y el mismo formato de configuración.
 
 ### Compilar e instalar
 
@@ -282,8 +299,8 @@ Tools/test-linux.sh
 Necesita Podman. La primera vez crea una imagen a partir de `rust:slim` con paquetes de Debian ([linux/Containerfile](linux/Containerfile)). Ejecuta tres grupos y guarda capturas en `build/pruebas-linux`:
 
 - **Motor:** 221 pruebas con bash, y después las de integración con el shell otra vez con zsh (31) y con fish (35). La de Neovim se omite si no está instalado, como en ese contenedor.
-- **App por dentro:** 363 comprobaciones, a escala 1 y 1,25, de terminal y desplazamiento (con y sin tarjetas), tarjetas de comandos, pestañas, divisiones y panel Git, con repositorios temporales y un `gh` simulado.
-- **Teclado y ratón:** 107 comprobaciones con un teclado, un ratón, un trackpad y un método de entrada virtuales en un escritorio Wayland (sway) sin pantalla.
+- **App por dentro:** 425 comprobaciones, a escala 1 y 1,25, de terminal y desplazamiento (con y sin tarjetas), tarjetas de comandos, pestañas, divisiones y panel Git, con repositorios temporales y un `gh` simulado.
+- **Teclado y ratón:** 122 comprobaciones con un teclado, un ratón, un trackpad y un método de entrada virtuales en un escritorio Wayland (sway) sin pantalla.
 
 Para construir el paquete Nix en un contenedor y pasar los dos últimos grupos con el resultado (capturas en `build/pruebas-nix`):
 

@@ -16,14 +16,14 @@ final class TerminalView: NSView, NSTextInputClient, NSSearchFieldDelegate {
     weak var delegate: TerminalViewDelegate?
     let session: Session
     private(set) var config: Config
-    private var theme: Theme
+    private(set) var theme: Theme
     private var fontSize: Double
     private(set) var renderer: Renderer!
     private var metal: CAMetalLayer { layer as! CAMetalLayer }
 
     private(set) var cols: Int, rows: Int
     var oscTitle = ""
-    private(set) var hasExited = false
+    private(set) var hasExited = false, failedToStart = false
     private let started = Date()
 
     private var framePending = false, lastFrame = 0.0
@@ -177,7 +177,8 @@ final class TerminalView: NSView, NSTextInputClient, NSSearchFieldDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             dirtyLock.lock(); dirtyQueued = false; dirtyLock.unlock()
-            scheduleFrame()
+            // En una pestaña oculta no se dibuja, pero su título sigue al día.
+            if isHiddenOrHasHiddenAncestor { noteChange() } else { scheduleFrame() }
         }
     }
     func scheduleFrame() {
@@ -363,6 +364,7 @@ final class TerminalView: NSView, NSTextInputClient, NSSearchFieldDelegate {
         hasExited = true
         // Un fallo inmediato (p. ej. un comando inexistente) se deja a la vista.
         if code != 0 && Date().timeIntervalSince(started) < 1.5 {
+            failedToStart = true
             session.withTerminal { $0.feed("\r\n\u{1b}[0;33m[El proceso terminó con código \(code). Pulsa una tecla para cerrar.]\u{1b}[0m") }
             scheduleFrame()
         } else { delegate?.terminalExited(self) }

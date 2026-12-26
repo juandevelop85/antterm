@@ -1,6 +1,6 @@
 //! Diálogos, menús, estilos y aspecto claro/oscuro.
 use antterm_core::input::{ALT, CMD, CTRL, SHIFT};
-use antterm_core::{luminance, Config, KeyTrigger};
+use antterm_core::{luminance, Config, KeyTrigger, TabColor};
 use gtk::{gdk, gio, glib, pango, prelude::*};
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
@@ -8,6 +8,8 @@ use std::rc::Rc;
 thread_local! {
     /// La prueba de humo responde por sí misma a las confirmaciones.
     pub static AUTO_ANSWER: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Lo último que se habría preguntado durante la prueba.
+    pub static ASKED: RefCell<String> = const { RefCell::new(String::new()) };
     static DARK: Cell<bool> = const { Cell::new(true) };
     /// Si el tema del terminal en uso es oscuro; la interfaz lo sigue.
     static DARK_UI: Cell<bool> = const { Cell::new(true) };
@@ -67,12 +69,28 @@ pub fn style(c: &Config) {
     let ink = if dark { 0xFFFFFF } else { 0 };
     let hex = |c: u32| format!("#{c:06x}");
     let (side, line, field) = (hex(mix(bg, ink, 0.05)), hex(divider(bg)), hex(mix(bg, ink, 0.1)));
+    let theme = c.theme(is_dark());
+    // Franja lateral en vertical e inferior arriba.
+    let tabs: String = TabColor::ALL
+        .iter()
+        .map(|k| format!(".ant-tabs .tab-{0} {{ box-shadow: inset 0 -3px {1}; }} .ant-tabs.vertical .tab-{0} {{ box-shadow: inset 3px 0 {1}; }}\n", k.id(), hex(k.rgb(&theme))))
+        .collect();
     let css = format!(
         "window.antterm {{ background: transparent; color: {fg}; }}
 window.antterm headerbar {{ background: {bg}; color: {fg}; box-shadow: none; border-bottom: 1px solid {side}; min-height: 34px; }}
 window.antterm notebook, window.antterm notebook > stack {{ background: transparent; }}
-window.antterm notebook > header {{ background: {side}; border-color: {line}; }}
-window.antterm notebook > header tab {{ min-height: 26px; padding: 2px 10px; color: {fg}; }}
+.ant-tabs {{ background: {side}; color: {fg}; font-size: 12px; border-bottom: 1px solid {line}; }}
+.ant-tabs.vertical {{ border-bottom: none; padding: 4px 0; }}
+.ant-tabs .tab {{ min-height: 30px; padding: 0 6px 0 11px; }}
+.ant-tabs .tab > label {{ opacity: 0.7; }}
+.ant-tabs .tab.selected {{ background: {field}; }}
+.ant-tabs .tab.selected > label {{ opacity: 1; font-weight: 600; }}
+.ant-tabs .heading {{ font-size: 10px; font-weight: 600; opacity: 0.65; padding: 5px 11px 3px; }}
+.ant-tabs button {{ min-width: 18px; min-height: 18px; padding: 2px 4px; }}
+.ant-tabs > button {{ min-height: 24px; padding: 2px 8px; }}
+.ant-tabs entry {{ min-height: 22px; padding: 0 4px; font-size: 12px; background: {bg}; color: {fg}; }}
+.ant-tabs separator {{ background: {line}; margin: 4px 8px; min-height: 1px; min-width: 1px; }}
+{tabs}
 window.antterm paned > separator {{ background: {line}; min-width: 1px; }}
 .ant-search {{ background: {field}; color: {fg}; border: 1px solid {line}; border-radius: 8px; padding: 6px 10px 6px 6px; margin: 8px; }}
 .ant-git {{ background: {side}; color: {fg}; font-size: 12px; }}
@@ -95,7 +113,7 @@ window.antterm paned > separator {{ background: {line}; min-width: 1px; }}
 .blue {{ background: alpha(#3584e4, 0.35); }} .green {{ background: alpha(#33d17a, 0.3); }} .yellow {{ background: alpha(#e5a50a, 0.35); }}
 .orange {{ background: alpha(#ff7800, 0.35); }} .gray {{ background: alpha(#9a9996, 0.3); }}
 .fg-orange {{ color: {orange}; }} .fg-green {{ color: {green}; }} .fg-red {{ color: {red}; }} .fg-yellow {{ color: {yellow}; }} .fg-purple {{ color: {purple}; }}",
-        fg = hex(fg), bg = hex(bg), side = side, line = line, field = field,
+        tabs = tabs, fg = hex(fg), bg = hex(bg), side = side, line = line, field = field,
         orange = if dark { "#ffa348" } else { "#a84300" }, green = if dark { "#57e389" } else { "#1c7a43" },
         red = if dark { "#ff7b7b" } else { "#b3131c" }, yellow = if dark { "#f8e45c" } else { "#7a5b00" }, purple = if dark { "#dc8add" } else { "#813d9c" },
     );
@@ -130,6 +148,7 @@ pub fn alert(w: Option<&gtk::Window>, title: &str, text: &str) {
 }
 pub fn confirm(at: &impl IsA<gtk::Widget>, title: &str, text: &str, button: &str, go: impl FnOnce() + 'static) {
     if AUTO_ANSWER.with_borrow(|a| a.is_some()) {
+        ASKED.with_borrow_mut(|a| *a = title.into());
         return go();
     }
     let d = gtk::AlertDialog::builder().message(title).detail(text).buttons(["Cancelar", button]).cancel_button(0).default_button(1).modal(true).build();
@@ -297,6 +316,15 @@ pub fn icon(name: &'static str) -> gtk::DrawingArea {
                 path(&[(8.0, 3.0), (8.0, 13.0)]);
                 path(&[(3.0, 8.0), (13.0, 8.0)])
             }
+            "close" => {
+                path(&[(4.5, 4.5), (11.5, 11.5)]);
+                path(&[(11.5, 4.5), (4.5, 11.5)])
+            }
+            "pin" => {
+                paint(0.75);
+                [(5.5, 2.0, 5.0, 1.8), (6.3, 3.0, 3.4, 5.0), (4.0, 8.0, 8.0, 1.8), (7.4, 9.5, 1.2, 4.5)].iter().for_each(|r| c.rectangle(r.0, r.1, r.2, r.3));
+                let _ = c.fill();
+            }
             "panel" => {
                 c.rectangle(2.0, 3.0, 12.0, 10.0);
                 let _ = c.stroke();
@@ -409,6 +437,19 @@ pub fn main_menu(c: &Config) -> gio::Menu {
         &[("Aumentar texto", "increase_font_size"), ("Reducir texto", "decrease_font_size"), ("Tamaño original", "reset_font_size")],
         &[("Abrir configuración", "open_config"), ("Recargar configuración", "reload_config")],
     ]);
+    let tab = menu(c, &[&[("Renombrar…", "rename_tab"), ("Fijar o soltar", "toggle_tab_pin")], &[("Cerrar pestaña", "close_tab")]]);
+    let mut colors: Vec<(&str, String)> = TabColor::ALL.iter().map(|k| (k.label(), format!("tab_color:{}", k.id()))).collect();
+    colors.push(("Ninguno", "tab_color:none".into()));
+    let colors: Vec<(&str, &str)> = colors.iter().map(|(t, a)| (*t, a.as_str())).collect();
+    tab.append_submenu(Some("Color"), &menu(c, &[&colors]));
+    let place = gio::Menu::new();
+    for (title, id) in [("Arriba", "top"), ("A la izquierda", "left"), ("A la derecha", "right")] {
+        place.append(Some(title), Some(&format!("app.tab-position::{id}")))
+    }
+    let tabs = gio::Menu::new();
+    tabs.append_submenu(Some("Pestaña"), &tab);
+    tabs.append_submenu(Some("Barra de pestañas"), &place);
+    m.insert_section(1, None, &tabs);
     let end = gio::Menu::new();
     end.append(Some("Acerca de antTerm"), Some("app.about"));
     let quit = gio::MenuItem::new(Some("Salir"), None);

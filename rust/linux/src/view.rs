@@ -103,6 +103,7 @@ pub struct ViewImp {
     grid: Cell<(usize, usize)>,
     pub title: RefCell<String>,
     pub exited: Cell<bool>,
+    pub failed_to_start: Cell<bool>,
     started: Cell<Option<Instant>>,
     siblings: Cell<bool>,
     changing: Cell<bool>,
@@ -635,6 +636,7 @@ impl TerminalView {
         i.exited.set(true);
         // Un fallo inmediato (p. ej. un comando inexistente) se deja a la vista.
         if code != 0 && i.started.get().is_some_and(|t| t.elapsed() < Duration::from_millis(1500)) {
+            i.failed_to_start.set(true);
             let m = format!("\r\n\x1b[0;33m[El proceso terminó con código {code}. Pulsa una tecla para cerrar.]\x1b[0m");
             self.session().with(|t| t.feed(m.as_bytes()));
             self.queue_draw()

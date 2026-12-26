@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prueba con teclado y ratón reales en el escritorio virtual: linux/desktop.sh linux/input-test.py BINARIO CARPETA"""
+"""Prueba con teclado y ratón reales en el escritorio virtual: linux/desktop.sh linux/input-test.py BINARIO CARPETA [pestanas]"""
 import os, re, socket, struct, subprocess as sp, sys, threading, time
 binary, out = sys.argv[1:3]
 os.makedirs(out, exist_ok=True)
@@ -131,6 +131,48 @@ def launch(**env):
     end = time.time() + 15
     while read("arranque") != "si" and time.time() < end: combo("ctrl", "u"); enter("echo si > arranque"); time.sleep(0.3)
     return app
+def finish():
+    keyboard.kill(); print(open(W + "/app.log").read()[-1500:]); print("fallos:", bad); sys.exit(bad > 0)
+def tabs():
+    """Pestañas en vertical. La lista empieza en y = 51 y cada una mide 30 píxeles."""
+    open(".config/antterm/config", "w").write("command-cards = false\ntab-position = left\nkeybind = f8=toggle_tab_pin\n")
+    app = launch(); enter("tty > p1"); check("pestañas: la primera", lambda: read("p1").startswith("/dev/pts/"))
+    combo("ctrl+shift", "t"); time.sleep(0.6); enter("tty > p2"); check("pestañas: la segunda", lambda: read("p2") not in ("", read("p1")))
+    click(80, 66, 2); time.sleep(0.3); shot("q-renombrar"); say("servidor"); key("-k", "Return"); time.sleep(0.3)
+    enter("tty > p3"); check("doble clic renombra y el foco vuelve a su terminal", lambda: read("p3") == read("p1"))
+    click(80, 66, 2); time.sleep(0.3); say("mal"); key("-k", "Escape"); enter("echo $((2+1)) > p4"); check("Escape cancela y devuelve el foco", lambda: read("p4") == "3")
+    cursor("set", 80, 66); cursor("press", "button1"); [cursor("move", 0, 10) for _ in range(5)]; cursor("release", "button1"); time.sleep(0.4)
+    combo("alt", "1"); time.sleep(0.3); enter("tty > p5"); check("arrastrar reordena", lambda: read("p5") == read("p2"))
+    click(80, 96, 1, "button3"); time.sleep(0.4); shot("r-menu-pestana"); key("-k", "Escape"); time.sleep(0.4)
+    enter("tty > p9"); check("cerrar el menú devuelve el foco", lambda: read("p9") == read("p2"))
+    click(80, 96, 1, "button3"); time.sleep(0.4); click(130, 117); time.sleep(0.5); say(" api"); key("-k", "Return"); time.sleep(0.4)
+    shot("s-pestanas"); click(1129, 23); time.sleep(0.5); shot("w-menu-ventana"); key("-k", "Escape"); time.sleep(0.4)
+    enter("echo $((5+2)) > p10"); check("cerrar el menú de la ventana devuelve el foco", lambda: read("p10") == "7")
+    click(1129, 23); time.sleep(0.4); click(1040, 145); time.sleep(0.6); shot("x-submenu"); click(1040, 115); time.sleep(0.6); shot("y-renombrar-menu"); say("web"); key("-k", "Return"); time.sleep(0.3); enter("tty > p6"); check("el menú renombra", lambda: read("p6") == read("p2"))
+    click(180, 96); time.sleep(0.5); combo("alt", "9"); time.sleep(0.3); enter("tty > p11"); check("la × cierra una pestaña sin elegirla antes", lambda: read("p11") == read("p2")); shot("s2-cerrada")
+    cursor("set", 200, 500); cursor("press", "button1"); [cursor("move", 20, 0) for _ in range(5)]; cursor("release", "button1"); time.sleep(0.4); shot("t-ancho")
+    key("-k", "F8"); enter("cd /usr/share; tty > ~/p7"); time.sleep(1); combo("ctrl+shift", "q")
+    state = lambda: read(".local/state/antterm/tabs")
+    def closed():
+        try: return app.wait(5) == 0
+        except sp.TimeoutExpired: return False
+    check("al salir, la fijada queda guardada", lambda: closed() and "/usr/share" in state())
+    app = launch(); check("al volver sigue guardada", lambda: "/usr/share" in state())
+    combo("alt", "1"); time.sleep(0.4); enter("pwd > ~/p8"); check("vuelve en su carpeta", lambda: read("p8") == "/usr/share"); shot("u-fijada")
+    app.kill(); app.wait()
+    # Un shell que no arranca: la tecla que pide el aviso cierra las pestañas, pero la fijada sigue guardada.
+    settings = open(".config/antterm/config").read(); open(".config/antterm/config", "w").write(settings + "command = /bin/false\n")
+    app = sp.Popen([binary, "-d", W], stderr=open(W + "/app.log", "a")); time.sleep(3); shot("u2-sin-shell")
+    for _ in range(8):
+        if app.poll() is None: sp.run(["wtype", "x"]); time.sleep(0.4)
+    check("si su shell falla al abrir, sigue guardada", lambda: closed() and "/usr/share" in state())
+    if app.poll() is None: app.kill(); app.wait()
+    open(".config/antterm/config", "w").write(settings.replace("left", "right"))
+    app = launch(); enter("stty size > ~/p12"); check("a la derecha desde el arranque, con su ancho", lambda: int((read("p12").split() or [0, 0])[1]) > 110); shot("u3-derecha")
+    combo("alt", "1"); time.sleep(0.4)
+    combo("ctrl+shift", "w"); time.sleep(0.6); shot("v-cerrar-fijada"); key("-k", "Return"); check("al cerrarla y confirmar se olvida", lambda: "/usr/share" not in state())
+    app.kill(); app.wait()
+if sys.argv[3:] == ["pestanas"]: tabs(); finish()
 app = launch()
 enter("echo 'ñandú €' > texto"); check("teclea texto con acentos", lambda: read("texto") == "ñandú €")
 enter("tty > t1"); check("shell en un PTY", lambda: read("t1").startswith("/dev/pts/"))
@@ -335,5 +377,4 @@ def reach():
 click(*MESSAGE); say("mm"); before = reach(); key("-k", "dead_acute"); after = reach(); shot("p-a-medias")
 check("mensaje del commit: el método de entrada del sistema va primero", lambda: after > before + 2)
 written("y se compone una sola vez", MESSAGE, "á", "dead_acute", "a"); app.kill(); app.wait()
-keyboard.kill()
-print(open(W + "/app.log").read()[-1500:]); print("fallos:", bad); sys.exit(bad > 0)
+finish()

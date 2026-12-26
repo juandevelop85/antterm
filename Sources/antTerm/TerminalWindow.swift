@@ -48,185 +48,183 @@ final class SplitContainer: NSView {
     }
 }
 
-/// Una pestaña (en macOS, cada pestaña nativa es una ventana).
-final class TerminalWindowController: NSWindowController, NSWindowDelegate, TerminalViewDelegate {
-    let container = SplitContainer()
-    let root: SidebarLayout
-    let git: GitPanelModel
-    private(set) var panes: [TerminalView] = []
-    private(set) weak var active: TerminalView?
+extension NSColor {
+    convenience init(rgb c: UInt32) { self.init(srgbRed: CGFloat(c >> 16 & 0xFF) / 255, green: CGFloat(c >> 8 & 0xFF) / 255, blue: CGFloat(c & 0xFF) / 255, alpha: 1) }
+}
+
+/// Una ventana con sus pestañas.
+final class TerminalWindowController: NSWindowController, NSWindowDelegate {
+    private(set) var tabs: [TerminalTab] = []
+    private(set) var current: TerminalTab
+    let bar = TabBar()
+    let content: TabLayout
     private var closing = false
 
-    init(config: Config, directory: String?, fontSize: Double? = nil) throws {
-        let first = try TerminalView(config: config, directory: directory, fontSize: fontSize)
-        let w = NSWindow(contentRect: NSRect(origin: .zero, size: first.contentSize(cols: config.windowCols, rows: config.windowRows)),
-                         styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
-        git = GitPanelModel(pullRequests: config.gitPullRequests)
-        root = SidebarLayout(main: container, side: GitPanelHost(model: git), width: config.gitPanelWidth)
+    init(tabs first: [TerminalTab], config: Config) {
+        current = first.last!
+        content = TabLayout(bar: bar, position: TabPosition(rawValue: config.tabPosition) ?? .top, width: config.tabBarWidth)
+        let w = NSWindow(contentRect: .zero, styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
         super.init(window: w)
-        git.window = w
-        git.focusTerminal = { [weak self] in self?.focus(self?.active) }
-        git.repositoryChanged = { [weak self] in self?.updatePanel() }
         w.delegate = self
         w.isRestorable = false // no guarda estado fuera del proyecto
         w.isReleasedWhenClosed = false
-        w.tabbingIdentifier = "antTerm"
+        w.tabbingMode = .disallowed
         w.titlebarAppearsTransparent = true
         w.contentMinSize = NSSize(width: 160, height: 60)
-        w.contentView = root
-        add(first); container.tree = .leaf(ObjectIdentifier(first))
-        active = first
-        w.initialFirstResponder = first
-        restyle()
+        bar.owner = self
+        for t in first { adopt(t); tabs.append(t) }
+        content.needsBar = bar.isNeeded
+        let size = current.active!.contentSize(cols: config.windowCols, rows: config.windowRows), extra = content.barSize
+        w.setContentSize(NSSize(width: size.width + extra.width, height: size.height + extra.height))
+        w.contentView = content
+        w.initialFirstResponder = current.active
+        show(current)
         w.center()
     }
     required init?(coder: NSCoder) { fatalError() }
 
-    private func add(_ v: TerminalView) { v.delegate = self; panes.append(v); container.addSubview(v) }
-    private func pane(_ id: ObjectIdentifier?) -> TerminalView? { panes.first { ObjectIdentifier($0) == id } }
+    // MARK: Pestañas
 
-    func focus(_ v: TerminalView?) { if let v { active = v; window?.makeFirstResponder(v) } }
-
-    private func restyle() {
-        guard let w = window, let v = active else { return }
-        let c = v.backgroundColor, dark = luminance(c) < 0.5
-        w.appearance = NSAppearance(named: dark ? .darkAqua : .aqua)
-        let color = NSColor(srgbRed: CGFloat(c >> 16 & 0xFF) / 255, green: CGFloat(c >> 8 & 0xFF) / 255, blue: CGFloat(c & 0xFF) / 255, alpha: 1)
-        let o = v.config.backgroundOpacity
-        w.isOpaque = o >= 1
-        w.backgroundColor = o >= 1 ? color : color.withAlphaComponent(max(o, 0.01))
-        container.dividerColor = color.blended(withFraction: 0.25, of: dark ? .white : .black) ?? .separatorColor
-        root.dividerColor = container.dividerColor
-        let side = color.blended(withFraction: 0.05, of: dark ? .white : .black) ?? color
-        if git.background != side { git.background = side }
+    private func adopt(_ t: TerminalTab) { t.owner = self; content.pages.addSubview(t.root) }
+    private func show(_ t: TerminalTab) {
+        let old = current
+        current = t
+        content.current = t.root
+        t.isShown = true
+        content.layoutSubtreeIfNeeded()
+        t.updatePanel()
+        if bar.renaming == nil { t.focus(t.active) } // si no, lo escrito acabaría en el shell
+        if old !== t { old.isShown = false }
+        t.restyle()
+        window?.title = t.title
+        refreshBar()
+        if bar.renaming == nil { bar.reveal(t) }
     }
-
-    // MARK: Panel Git
-
-    /// nil: según la configuración; si el usuario usa el atajo, manda su elección.
-    private var panelChoice: Bool?
-    private func updatePanel() {
-        let auto = active?.config.gitPanel == "auto" && git.repo != nil && root.bounds.width >= 700
-        let show = panelChoice ?? auto
-        guard root.isSideVisible != show else { return }
-        if !show, let r = window?.firstResponder as? NSView, r.isDescendant(of: root.side) { focus(active) }
-        root.isSideVisible = show
-        git.isVisible = show
+    private func refreshBar() {
+        bar.reload()
+        content.needsBar = bar.isNeeded
     }
-    private func followDirectory() { git.follow(active?.session.workingDirectory) }
-
-    // MARK: Paneles
-
-    func split(_ d: Direction) {
-        guard let v = active, let tree = container.tree else { return }
-        container.zoomed = nil
-        do {
-            let n = try TerminalView(config: v.config, directory: v.session.workingDirectory, fontSize: v.currentFontSize)
-            add(n)
-            container.tree = tree.splitting(ObjectIdentifier(v), with: ObjectIdentifier(n), toward: d)
-            container.layoutSubtreeIfNeeded()
-            focus(n)
-        } catch { NSAlert(error: error).runModal() }
-        redrawAll()
+    /// Detrás de la actual, y siempre después de las fijadas.
+    func insert(_ t: TerminalTab) {
+        bar.endRename(save: true)
+        adopt(t)
+        let at = Tabs.place(tabs.map(\.pinned) + [t.pinned], from: tabs.count, to: (tabs.firstIndex { $0 === current } ?? tabs.count) + 1)
+        tabs.insert(t, at: at)
+        show(t)
     }
-    private func redrawAll() { panes.forEach { $0.scheduleFrame() } }
-
-    func close(_ v: TerminalView) {
-        guard let i = panes.firstIndex(where: { $0 === v }) else { return }
-        if panes.count == 1 { closing = true; window?.close(); return }
-        let order = container.tree?.leaves ?? []
-        let at = order.firstIndex(of: ObjectIdentifier(v)) ?? 0
-        let wasActive = active === v
-        panes.remove(at: i); v.shutdown(); v.removeFromSuperview()
-        container.zoomed = nil
-        container.tree = container.tree?.removing(ObjectIdentifier(v))
-        container.layoutSubtreeIfNeeded()
-        if wasActive { focus(pane(container.tree?.leaves[max(0, at - 1)])) }
-        redrawAll()
+    func select(_ t: TerminalTab) { if t !== current, tabs.contains(where: { $0 === t }) { bar.endRename(save: true); show(t) } }
+    func move(_ t: TerminalTab, to: Int) {
+        guard let from = tabs.firstIndex(where: { $0 === t }) else { return }
+        let at = Tabs.place(tabs.map(\.pinned), from: from, to: to)
+        guard at != from else { return }
+        tabs.remove(at: from); tabs.insert(t, at: at)
+        changed()
     }
+    func setPinned(_ t: TerminalTab, _ on: Bool) {
+        guard t.pinned != on, let from = tabs.firstIndex(where: { $0 === t }) else { return }
+        t.pinned = on
+        move(t, to: from)
+        changed()
+    }
+    func setColor(_ t: TerminalTab, _ c: TabColor?) { t.color = c; changed() }
+    func rename(_ t: TerminalTab, _ s: String) { t.name = Tabs.cleanName(s); changed() }
+    private func changed() { refreshBar(); AppDelegate.shared.tabsChanged() }
 
-    private func confirm(_ busy: [TerminalView], _ go: @escaping () -> Void) {
-        guard let w = window, let v = busy.first(where: { $0.config.confirmClose }) else { go(); return }
+    /// Cierra la pestaña sin preguntar. Si estaba fijada, se olvida, salvo que `keep` la deje para la próxima vez.
+    func remove(_ t: TerminalTab, keep: Bool = false) {
+        guard let i = tabs.firstIndex(where: { $0 === t }) else { return }
+        if bar.renaming === t { bar.endRename(save: false) }
+        tabs.remove(at: i)
+        if keep, t.pinned { AppDelegate.shared.park(t.saved) }
+        t.shutdown()
+        if tabs.isEmpty { closing = true; window?.close(); return }
+        if t === current { show(tabs[min(i, tabs.count - 1)]) }
+        t.root.removeFromSuperview()
+        changed()
+    }
+    /// Una fijada pregunta siempre; las demás, si algo sigue en marcha.
+    func requestClose(_ t: TerminalTab) {
+        let busy = t.busyPanes.first { $0.config.confirmClose }
+        guard t.pinned || busy != nil else { remove(t); return }
+        ask(t.pinned ? "¿Cerrar la pestaña fijada «\(t.title)»?" : "¿Cerrar?",
+            [t.pinned ? "Dejará de abrirse al iniciar antTerm." : nil, busy.map(Self.running)].compactMap { $0 }.joined(separator: "\n")) { [weak self] in self?.remove(t) }
+    }
+    private static func running(_ v: TerminalView) -> String { "«\(v.session.foregroundName ?? "Un proceso")» sigue en ejecución y se terminará." }
+    func confirm(_ busy: [TerminalView], _ go: @escaping () -> Void) {
+        guard let v = busy.first(where: { $0.config.confirmClose }) else { go(); return }
+        ask("¿Cerrar?", Self.running(v), go)
+    }
+    private func ask(_ title: String, _ text: String, _ go: @escaping () -> Void) {
+        guard let w = window else { return }
         let a = NSAlert()
-        a.messageText = "¿Cerrar?"
-        a.informativeText = "«\(v.session.foregroundName ?? "Un proceso")» sigue en ejecución y se terminará."
+        a.messageText = title; a.informativeText = text
         a.addButton(withTitle: "Cerrar"); a.addButton(withTitle: "Cancelar")
         a.beginSheetModal(for: w) { if $0 == .alertFirstButtonReturn { go() } }
     }
-    var busyPanes: [TerminalView] { panes.filter { !$0.hasExited && $0.session.isBusy } }
+    var busyPanes: [TerminalView] { tabs.flatMap(\.busyPanes) }
+
+    // MARK: Aspecto
+
+    func restyle(_ t: TerminalTab) {
+        guard t === current, let w = window, let v = t.active else { return }
+        let look = NSAppearance.Name(rawValue: t.isDark ? NSAppearance.Name.darkAqua.rawValue : NSAppearance.Name.aqua.rawValue)
+        if w.appearance?.name != look { w.appearance = NSAppearance(named: look) }
+        let o = v.config.backgroundOpacity
+        w.isOpaque = o >= 1
+        w.backgroundColor = o >= 1 ? t.background : t.background.withAlphaComponent(max(o, 0.01))
+        content.dividerColor = t.container.dividerColor
+        bar.setStyle(background: t.shade(0.05), selected: t.shade(0.16), theme: v.theme)
+    }
+    func titleChanged(_ t: TerminalTab) {
+        if t === current, window?.title != t.title { window?.title = t.title }
+        bar.reload()
+    }
+    /// Posición y ancho nuevos; el ancho arrastrado se respeta si la configuración no lo cambia.
+    func apply(_ c: Config, old: Config) {
+        if c.tabBarWidth != old.tabBarWidth { content.width = c.tabBarWidth }
+        content.position = TabPosition(rawValue: c.tabPosition) ?? .top
+        refreshBar()
+        content.layoutSubtreeIfNeeded()
+        current.updatePanel()
+    }
 
     // MARK: Acciones
 
-    func perform(_ action: String) {
+    func perform(_ action: String, in t: TerminalTab) {
         let parts = action.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
         let name = parts[0], arg = parts.count > 1 ? parts[1] : ""
-        if active?.perform(name, arg) == true { return }
-        let group = window?.tabGroup?.windows ?? window.map { [$0] } ?? []
-        func select(_ i: Int) { if group.indices.contains(i) { group[i].makeKeyAndOrderFront(nil) } }
-        let current = group.firstIndex { $0 === window } ?? 0
+        if t.active?.perform(name, arg) == true { return }
+        func go(_ i: Int) { if tabs.indices.contains(i) { select(tabs[i]) } }
+        let at = tabs.firstIndex { $0 === current } ?? 0
         switch name {
-        case "new_split":
-            split(Direction(rawValue: arg) ?? ((active?.bounds.width ?? 0) > (active?.bounds.height ?? 0) ? .right : .down))
-        case "goto_split":
-            guard let v = active, let tree = container.tree, panes.count > 1 else { return }
-            container.zoomed = nil
-            if let d = Direction(rawValue: arg) { focus(pane(tree.neighbor(of: ObjectIdentifier(v), d, in: container.bounds))) } else {
-                let l = tree.leaves, i = l.firstIndex(of: ObjectIdentifier(v)) ?? 0
-                focus(pane(l[(i + (arg == "previous" ? l.count - 1 : 1)) % l.count]))
-            }
-        case "resize_split":
-            let p = arg.split(separator: ",")
-            guard let v = active, p.count == 2, let d = Direction(rawValue: String(p[0])), let px = Double(p[1]) else { return }
-            container.tree = container.tree?.resizing(ObjectIdentifier(v), d, by: px, in: container.bounds)
-        case "toggle_git_panel":
-            panelChoice = !root.isSideVisible
-            followDirectory(); updatePanel()
-        case "equalize_splits": container.tree = container.tree?.equalized()
-        case "toggle_split_zoom":
-            guard let v = active, panes.count > 1 else { return }
-            container.zoomed = container.zoomed == nil ? ObjectIdentifier(v) : nil
-            container.needsDisplay = true
-        case "close_surface": if let v = active { confirm(busyPanes.filter { $0 === v }) { [weak self] in self?.close(v) } }
-        case "close_tab": window?.performClose(nil)
-        case "close_window": for w in group { w.performClose(nil) }
-        case "next_tab": select((current + 1) % max(1, group.count))
-        case "previous_tab": select((current + group.count - 1) % max(1, group.count))
-        case "last_tab": select(group.count - 1)
-        case "goto_tab": select((Int(arg) ?? 1) - 1)
+        case "close_tab": requestClose(t)
+        case "close_window": window?.performClose(nil)
+        case "next_tab": go((at + 1) % max(1, tabs.count))
+        case "previous_tab": go((at + tabs.count - 1) % max(1, tabs.count))
+        case "last_tab": go(tabs.count - 1)
+        case "goto_tab": go((Int(arg) ?? 1) - 1)
+        case "rename_tab": bar.beginRename(t)
+        case "toggle_tab_pin": setPinned(t, !t.pinned)
+        case "tab_color": if let c = TabColor(arg) { setColor(t, c) } else if arg == "none" { setColor(t, nil) }
         case "toggle_fullscreen": window?.toggleFullScreen(nil)
-        default: break
+        default: t.perform(name, arg)
         }
     }
-    @objc override func newWindowForTab(_ sender: Any?) { AppDelegate.shared.perform("new_tab") }
 
-    // MARK: Delegados
+    // MARK: Ventana
 
-    func terminal(_ v: TerminalView, perform action: String) { active = v; AppDelegate.shared.perform(action, from: self) }
-    func terminalFocused(_ v: TerminalView) { if panes.contains(where: { $0 === v }) { active = v; updateTitle(); restyle(); redrawAll(); followDirectory() } }
-    func terminalExited(_ v: TerminalView) { close(v) }
-    func terminalChanged(_ v: TerminalView) { if v === active { updateTitle(); restyle(); followDirectory() } }
-    private func updateTitle() {
-        guard let v = active else { return }
-        var t = v.oscTitle
-        if t.isEmpty {
-            let dir = v.session.workingDirectory.map { ($0 as NSString).abbreviatingWithTildeInPath }
-            t = [v.session.foregroundName, dir].compactMap { $0 }.joined(separator: " — ")
-        }
-        if t.isEmpty { t = "antTerm" }
-        if window?.title != t { window?.title = t }
-    }
-    func windowDidResize(_ n: Notification) { updatePanel() }
-    func windowDidBecomeKey(_ n: Notification) { git.refresh(); panes.forEach { $0.focusChanged() } }
-    func windowDidResignKey(_ n: Notification) { panes.forEach { $0.focusChanged() } }
-    func windowDidChangeOcclusionState(_ n: Notification) { redrawAll() }
+    func windowDidResize(_ n: Notification) { content.layoutSubtreeIfNeeded(); current.updatePanel() }
+    func windowDidBecomeKey(_ n: Notification) { current.git.refresh(); current.panes.forEach { $0.focusChanged() } }
+    func windowDidResignKey(_ n: Notification) { current.panes.forEach { $0.focusChanged() } }
+    func windowDidChangeOcclusionState(_ n: Notification) { current.redrawAll() }
     func windowShouldClose(_ w: NSWindow) -> Bool {
         if closing || busyPanes.isEmpty { return true }
         confirm(busyPanes) { [weak self] in self?.closing = true; self?.window?.close() }
         return false
     }
     func windowWillClose(_ n: Notification) {
-        git.close()
-        panes.forEach { $0.shutdown() }
-        AppDelegate.shared.remove(self)
+        bar.endRename(save: true)
+        AppDelegate.shared.closing(self) // recuerda las fijadas antes de cerrar sus shells
+        tabs.forEach { $0.shutdown() }
     }
 }

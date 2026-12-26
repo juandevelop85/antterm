@@ -37,6 +37,11 @@
 # Con zsh, bash 4.4 o posterior o fish 4, sin `command` y, en zsh y bash, sin una trampa DEBUG. Con false, la vista clásica.
 # command-cards = true
 
+# tab-position: dónde va la barra de pestañas: top, left o right. También se cambia desde el menú, que guarda aquí la elección.
+# tab-position = top
+# Ancho inicial de la barra vertical, de 120 a 400
+# tab-bar-width = 200
+
 # git-panel: auto (aparece al entrar en un repositorio) o hidden (solo con Ctrl+Mayús+G)
 # git-panel = auto
 # git-panel-width = 360

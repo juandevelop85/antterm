@@ -426,6 +426,31 @@ private func hist(_ t: Terminal) -> [String] {
     @Test func unescape() { #expect(Config.unescape(#"a\x05\n\\"#) == "a\u{05}\n\\") }
 }
 
+@Suite struct TabTests {
+    @Test func settings() {
+        #expect(Config().tabPosition == "top" && Config().tabBarWidth == 200)
+        let c = Config.parse("tab-position = left\ntab-bar-width = 260")
+        #expect(c.errors.isEmpty && c.tabPosition == "left" && c.tabBarWidth == 260 && c.gitPanel == "auto" && c.gitPanelWidth == 360)
+    }
+    @Test func colorsAndOrder() {
+        #expect(TabColor.all.count == 8 && TabColor("red")?.label == "Rojo" && TabColor("none") == nil)
+        #expect(Theme().tabColors.count == 8 && Theme().tabColors[0] == 0xF07178 && Theme().color(TabColor("gray")!) == 0x59637A)
+        #expect(Tabs.place([true, true, false, false], from: 3, to: 0) == 2 && Tabs.place([true, false, true], from: 2, to: 2) == 1)
+        #expect(Tabs.cleanName(" a\tb ") == "a b" && Tabs.cleanName(" ") == nil)
+    }
+    @Test func stateAndSettingsOnDisk() throws {
+        let dir = NSTemporaryDirectory() + "ant-tabs-swift-\(getpid())", old = getenv("XDG_STATE_HOME").map { String(cString: $0) }
+        setenv("XDG_STATE_HOME", dir, 1)
+        defer { if let old { setenv("XDG_STATE_HOME", old, 1) } else { unsetenv("XDG_STATE_HOME") }; try? FileManager.default.removeItem(atPath: dir) }
+        let tabs = [SavedTab(name: "a\tb", color: TabColor("blue"), directory: "/tmp"), SavedTab(name: nil, color: nil, directory: nil)]
+        #expect(Tabs.load().isEmpty && Tabs.save(tabs) == nil && Tabs.load() == tabs)
+        let path = dir + "/config"
+        #expect(Config.save("tab-position", "left", template: "# hola\n", to: path) == nil)
+        #expect(try String(contentsOfFile: path, encoding: .utf8) == "# hola\ntab-position = left\n")
+        #expect(Config.save("tab-position", "left", template: "", to: "/dev/null/x") != nil)
+    }
+}
+
 @Suite struct SplitTests {
     let r = CGRect(x: 0, y: 0, width: 201, height: 101)
     @Test func layoutAndNavigation() {

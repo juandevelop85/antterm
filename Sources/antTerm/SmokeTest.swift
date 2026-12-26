@@ -22,7 +22,8 @@ final class SmokeTest {
         }
         try? "unset HISTFILE\nPS1='%1~ %# '\n".write(toFile: home + "/.zshrc", atomically: true, encoding: .utf8)
         setenv("HOME", home, 1)
-        for k in ["ZDOTDIR", "HISTFILE", "ENV", "BASH_ENV", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME"] { unsetenv(k) }
+        for k in ["ZDOTDIR", "HISTFILE", "ENV", "BASH_ENV", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"] { unsetenv(k) }
+        setenv("ANTTERM_CONFIG", home + "/ajustes/config", 1)
         TerminalView.pasteboard = NSPasteboard(name: .init("dev.antterm.smoke"))
         // Desde el run loop y no desde GCD: la cola principal no es reentrante y `pump` debe poder vaciarla.
         RunLoop.main.perform { [self] in
@@ -30,7 +31,7 @@ final class SmokeTest {
             TerminalView.pasteboard.releaseGlobally()
             print(failures == 0 ? "HUMO: OK" : "HUMO: \(failures) fallo(s)")
             fflush(stdout)
-            AppDelegate.shared.controllers.flatMap(\.panes).forEach { $0.shutdown() }
+            AppDelegate.shared.tabs.flatMap(\.panes).forEach { $0.shutdown() }
             pump(0.2)
             try? fm.removeItem(atPath: home)
             exit(failures == 0 ? 0 : 1)
@@ -48,7 +49,8 @@ final class SmokeTest {
         check(what, c())
     }
     private var app: AppDelegate { .shared }
-    private var ctl: TerminalWindowController { app.controllers.last! }
+    private var win: TerminalWindowController { app.windows.last! }
+    private var ctl: TerminalTab { win.current }
     private var view: TerminalView { ctl.active! }
     private func shows(_ s: String) -> Bool { view.session.withTerminal { $0.screenText.contains(s) } }
 
@@ -684,10 +686,11 @@ final class SmokeTest {
 
         // Pestañas
         let first = ctl
-        key("t", 17, .command); wait("⌘T abre pestaña") { app.controllers.count == 2 && first.window?.tabGroup?.windows.count == 2 && shows("ant%") }
-        app.perform("previous_tab"); pump(0.1); check("cambiar de pestaña", first.window?.tabGroup?.selectedWindow === first.window)
-        let pid = ctl.active!.session.pid
-        ctl.window?.close(); wait("cerrar pestaña termina su shell") { app.controllers.count == 1 && kill(pid, 0) != 0 }
+        key("t", 17, .command); wait("⌘T abre pestaña") { win.tabs.count == 2 && ctl !== first && shows("ant%") }
+        app.perform("previous_tab"); pump(0.1); check("cambiar de pestaña", ctl === first && view.window?.firstResponder === view && win.tabs[1].root.isHidden)
+        let pid = win.tabs[1].active!.session.pid
+        win.remove(win.tabs[1]); wait("cerrar pestaña termina su shell") { win.tabs.count == 1 && kill(pid, 0) != 0 }
+        tabSteps()
 
         gitSteps()
         let classic = app.config
@@ -715,7 +718,156 @@ final class SmokeTest {
         }.joined() + mark("A;k=x") + "$ " + mark("B;k=x")
         print(String(format: "  60 filas con texto largo y tarjetas: %.3f ms", frameTime(long, rows: 60, cards: true)))
         print(String(format: "  con todas las celdas llenas: %.3f ms", frameTime(String(repeating: "abcdefghij", count: 300))))
+
+        // Salir: los shells terminan después de guardar, y eso no olvida las fijadas.
+        win.rename(ctl, "queda"); win.setPinned(ctl, true); let last = ctl.active!.session.pid
+        check("salir no olvida las fijadas", app.applicationShouldTerminate(NSApp) == .terminateNow); pump(0.5)
+        check("ni al terminar sus shells", kill(last, 0) != 0 && Tabs.load().map(\.name) == ["queda"])
     }
+    // MARK: Pestañas
+
+    private func barMouse(_ type: NSEvent.EventType, _ p: NSPoint, clicks: Int = 1, to target: NSView? = nil) -> NSView? {
+        let w = win.window!, at = win.bar.convert(p, to: nil)
+        let e = NSEvent.mouseEvent(with: type, location: at, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime, windowNumber: w.windowNumber, context: nil, eventNumber: 0, clickCount: clicks, pressure: 1)!
+        guard let v = target ?? w.contentView!.hitTest(w.contentView!.superview!.convert(at, from: nil)) else { return nil }
+        switch type {
+        case .leftMouseDown: v.mouseDown(with: e)
+        case .leftMouseDragged: v.mouseDragged(with: e)
+        default: v.mouseUp(with: e)
+        }
+        return v
+    }
+    private func middle(_ t: TerminalTab) -> NSPoint { let f = win.bar.frame(of: t); return NSPoint(x: f.midX, y: f.midY) }
+    private func click(_ t: TerminalTab, times: Int = 1) {
+        for n in 1...times { let v = barMouse(.leftMouseDown, middle(t), clicks: n); if n < times { _ = barMouse(.leftMouseUp, middle(t), to: v) } }
+    }
+    /// La ventana entera, sin los terminales, que dibuja Metal.
+    private func windowImage() -> NSBitmapImageRep {
+        win.content.layoutSubtreeIfNeeded()
+        let v = win.content, k = win.window!.backingScaleFactor
+        let r = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(v.bounds.width * k), pixelsHigh: Int(v.bounds.height * k), bitsPerSample: 8, samplesPerPixel: 4, hasAlpha: true, isPlanar: false,
+                                 colorSpaceName: .calibratedRGB, bytesPerRow: 0, bitsPerPixel: 0)!.retagging(with: .sRGB)!
+        r.size = v.bounds.size
+        v.cacheDisplay(in: v.bounds, to: r); return r
+    }
+    private func barShot(_ name: String) { pump(0.6); try? windowImage().representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: dir + "/\(name).png")) }
+    private func field() -> NSTextView? { win.window?.firstResponder as? NSTextView }
+    private func write(_ s: String) { field()?.selectAll(nil); field()?.insertText(s, replacementRange: NSRange(location: NSNotFound, length: 0)) }
+    private func names(_ c: TerminalWindowController) -> [String?] { c.tabs.map(\.name) }
+
+    private func tabSteps() {
+        let fm = FileManager.default, original = ctl, settings = home + "/ajustes/config"
+        app.perform("reset"); run("cd ~; clear"); pump(0.3)
+        check("arriba y con una pestaña no hay barra", win.bar.isHidden && win.content.pages.frame == win.content.bounds)
+        app.perform("tab_color:red"); check("con color sí", !win.bar.isHidden); app.perform("tab_color:none"); check("y sin él se va", win.bar.isHidden)
+
+        // Orden y pestaña nueva
+        app.perform("new_tab"); wait("segunda") { shows("ant%") }; let a = ctl; win.rename(a, "a")
+        app.perform("toggle_tab_pin"); check("fijar la lleva al principio", win.tabs[0] === a && a.pinned)
+        app.perform("new_tab"); wait("tercera") { shows("ant%") }; let b = ctl; win.rename(b, "b")
+        check("la nueva va detrás de las fijadas", names(win) == ["a", "b", nil])
+        check("una fijada queda guardada", Tabs.load().map(\.name) == ["a"])
+
+        // Oculta pero viva
+        run("sleep 0.6; echo OCULTA; cd /usr/lib"); win.select(original); pump(1.6)
+        check("una pestaña oculta sigue trabajando", b.active!.session.withTerminal { $0.screenText.contains("\nOCULTA") } && b.automaticTitle.contains("/usr/lib"))
+        win.select(a); run("cd /usr/lib"); wait("la carpeta de la fijada se recuerda") { Tabs.load().first?.directory == "/usr/lib" }
+
+        // Las tres posiciones
+        for p in ["left", "right", "top"] {
+            app.perform("tab_position:" + p); pump(0.1)
+            let bar = win.bar.frame, pages = win.content.pages.frame
+            check("posición \(p): barra y terminal no se pisan", !bar.isEmpty && !pages.isEmpty && !bar.intersects(pages) && view.frame.width <= pages.width)
+            check("y está en su sitio", p == "left" ? bar.maxX < pages.minX : p == "right" ? bar.minX > pages.maxX : bar.maxY < pages.minY)
+            check("queda en la configuración", (try? String(contentsOfFile: settings, encoding: .utf8))?.contains("\ntab-position = \(p)\n") == true)
+        }
+        check("con el resto del ejemplo", (try? String(contentsOfFile: settings, encoding: .utf8))?.contains("# font-family = Menlo") == true)
+        chmod(settings, 0o444); app.perform("tab_position:left")
+        check("de solo lectura: cambia igualmente y no se toca", win.content.position == .left && Config.load().tabPosition == "top"); chmod(settings, 0o644)
+
+        // Ratón: elegir, renombrar y arrastrar
+        click(b); check("clic elige", ctl === b && view.window?.firstResponder === view)
+        let before = view.session.withTerminal { $0.screenText }
+        click(b, times: 2); check("doble clic edita el nombre", win.bar.renaming === b && field() != nil)
+        write("servidor"); key("\r", 36); pump(0.3)
+        check("Intro lo guarda", b.name == "servidor" && win.window?.title == "servidor" && win.bar.renaming == nil)
+        check("y el shell no recibe nada", view.session.withTerminal { $0.screenText } == before && view.window?.firstResponder === view)
+        app.perform("rename_tab"); write("otro"); key("\u{1b}", 53); check("Escape lo deja como estaba", b.name == "servidor" && win.bar.renaming == nil)
+        app.perform("rename_tab"); write("  "); key("\r", 36); check("vacío recupera el automático", b.name == nil && b.title.contains("/usr/lib"))
+        app.perform("rename_tab"); write("al salir"); click(a); check("perder el foco guarda", b.name == "al salir" && ctl === a)
+        app.perform("new_tab"); wait("cuarta") { shows("ant%") }; let gone = ctl
+        app.perform("rename_tab"); write("x"); win.remove(gone); pump(0.2); check("cerrar mientras se edita", win.tabs.count == 3 && win.bar.renaming == nil)
+        app.perform("new_tab"); wait("quinta") { shows("ant%") }; run("sleep 0.6; exit"); win.bar.beginRename(b); write("a medias")
+        wait("la pestaña actual termina mientras se edita otra") { win.tabs.count == 3 }; pump(0.2)
+        check("y no quita el foco al nombre", win.bar.renaming === b && field() != nil)
+        key("\u{1b}", 53); check("que después vuelve al terminal", view.window?.firstResponder === view)
+        // Un shell que falla al abrir: la tecla que pide el aviso cierra la pestaña, pero no la olvida.
+        let good = app.config; app.reload(Config.parse("command = /usr/bin/false\ntab-position = left"))
+        app.perform("new_tab"); win.rename(ctl, "sin shell"); win.setPinned(ctl, true); let broken = ctl
+        wait("un shell que falla se queda a la vista") { broken.active!.hasExited }
+        if ctl === broken { key("x", 7) }
+        check("al cerrarla sigue guardada", win.tabs.count == 3 && Tabs.load().contains { $0.name == "sin shell" })
+        app.perform("new_tab"); win.rename(ctl, "otra"); win.setPinned(ctl, true); wait("otra igual") { ctl.active!.hasExited }
+        win.remove(ctl); check("pero cerrarla a propósito la olvida", !Tabs.load().contains { $0.name == "otra" })
+        app.reload(good); app.unpark("sin shell"); win.select(a)
+        win.rename(original, "o"); win.rename(b, "b")
+        let v = barMouse(.leftMouseDown, middle(original)); _ = barMouse(.leftMouseDragged, middle(b), to: v); _ = barMouse(.leftMouseDragged, NSPoint(x: 20, y: 1), to: v); _ = barMouse(.leftMouseUp, .zero, to: v)
+        check("arrastrar no entra en las fijadas", names(win) == ["a", "o", "b"])
+
+        // Color
+        win.select(a); win.setColor(a, TabColor("red")); win.setColor(b, TabColor("blue")); win.setPinned(original, true)
+        let strip = { () -> UInt32 in
+            let f = self.win.bar.convert(self.win.bar.frame(of: a), to: self.win.content), r = self.windowImage(), k = CGFloat(r.pixelsWide) / self.win.content.bounds.width
+            let c = r.colorAt(x: Int((f.minX + 1) * k), y: Int(f.midY * k))!.usingColorSpace(.sRGB)!
+            return UInt32((c.redComponent * 255).rounded()) << 16 | UInt32((c.greenComponent * 255).rounded()) << 8 | UInt32((c.blueComponent * 255).rounded())
+        }
+        // Con margen: la captura pasa por el perfil de color de la pantalla.
+        let near = { (x: UInt32, y: UInt32) in [16, 8, 0].allSatisfy { abs(Int(x >> $0 & 0xFF) - Int(y >> $0 & 0xFF)) < 26 } }
+        let red = strip(); check(String(format: "franja del color del tema (%06x)", red), near(red, 0xF07178))
+        barShot("pestanas-izquierda"); app.perform("tab_position:right"); barShot("pestanas-derecha"); app.perform("tab_position:top"); barShot("pestanas-arriba")
+        app.perform("tab_position:left"); let dark = app.config; app.reload(Config.parse("theme = ant-light\ntab-position = left\ncommand-cards = false")); barShot("pestanas-claro"); app.reload(dark)
+        app.perform("tab_color:none"); check("sin color no hay franja", !near(strip(), 0xF07178))
+
+        // La elegida se ve aunque no quepan todas
+        app.perform("tab_position:top"); let whole = win.window!.frame; var tight = whole; tight.size.width = 300; win.window!.setFrame(tight, display: true)
+        win.select(win.tabs.last!); app.perform("new_tab"); pump(0.3); let f = win.bar.frame(of: ctl)
+        check("la pestaña elegida queda a la vista", f.minX >= -1 && f.maxX <= win.bar.bounds.maxX + 1)
+        win.remove(ctl); win.window!.setFrame(whole, display: true); app.perform("tab_position:left"); win.select(a)
+
+        // Ventana estrecha
+        let wide = win.window!.frame; var small = wide; small.size.width = 300; win.window!.setFrame(small, display: true); pump(0.1)
+        check("el terminal conserva 160 puntos", view.frame.width >= 160 && win.bar.frame.width >= 100); win.window!.setFrame(wide, display: true)
+
+        // Cerrar una fijada pregunta
+        win.setPinned(original, false); app.perform("close_tab"); wait("cerrar una fijada pregunta") { win.window?.attachedSheet != nil }
+        check("y no la cierra", win.tabs.contains { $0 === a }); win.window!.endSheet(win.window!.attachedSheet!, returnCode: .alertSecondButtonReturn); pump(0.4)
+        app.perform("close_surface"); wait("con el atajo del panel, también") { win.window?.attachedSheet != nil }
+        win.window!.endSheet(win.window!.attachedSheet!, returnCode: .alertFirstButtonReturn); wait("al confirmar se cierra y se olvida") { win.tabs.count == 2 && Tabs.load().isEmpty }
+
+        // Dos ventanas con fijadas; cerrar una no las pierde
+        win.select(b); win.setPinned(b, true); let one = win
+        app.perform("new_window"); pump(0.5); let c = ctl; win.rename(c, "c"); win.setPinned(c, true); win.setColor(c, TabColor("green"))
+        check("se guardan las de todas", Set(Tabs.load().map(\.name)) == ["b", "c"])
+        win.window?.close(); pump(0.2); one.rename(b, "b2")
+        check("cerrar una ventana no las olvida", app.windows.count == 1 && Set(Tabs.load().map(\.name)) == ["b2", "c"])
+        // Al cerrar todas y abrir otra, vuelven
+        let folder = home + "/borrada"; try? fm.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        win.select(b); pump(0.2); run("cd ~/borrada"); wait("carpeta que se borrará") { Tabs.load().contains { $0.directory == folder } }
+        win.window?.close(); pump(0.2); try? fm.removeItem(atPath: folder)
+        check("sin ventanas siguen guardadas", app.windows.isEmpty && Tabs.load().count == 2)
+        app.perform("new_window"); pump(0.8)
+        check("vuelven, con una normal activa", names(win) == ["c", "b2", nil] && win.tabs[0].color?.id == "green" && win.tabs[0].pinned && win.tabs[1].pinned && ctl === win.tabs[2] && !ctl.pinned)
+        win.select(win.tabs[1]); wait("si la carpeta no existe, en la de inicio") { ctl.active?.session.workingDirectory == app.config.workingDirectory ?? home }
+        let b2 = { Tabs.load().first { $0.name == "b2" }?.directory }
+        pump(0.3); win.setColor(ctl, TabColor("blue")); check("pero se recuerda la suya, por si vuelve", b2() == folder)
+        run("cd /usr/bin"); wait("hasta que se va a otra") { b2() == "/usr/bin" }
+        run("exit"); wait("exit en una fijada la olvida") { win.tabs.count == 2 && Tabs.load().map(\.name) == ["c"] }
+        win.remove(win.tabs[0]); check("no queda ninguna", Tabs.load().isEmpty && win.tabs.count == 1)
+
+        app.perform("tab_position:top"); pump(0.1); check("como al principio", win.bar.isHidden)
+        run("cd /usr/lib"); pump(0.3)
+    }
+
     /// Milisegundos de CPU de este hilo por fotograma de 100 columnas: el mejor de varios grupos, para que no cuenten otros procesos.
     private func frameTime(_ text: String, rows: Int = 30, cards: Bool = false) -> Double {
         let t = Terminal(cols: 100, rows: rows), r = view.renderer!, frames = 50

@@ -12,6 +12,7 @@ pub mod selection;
 pub mod session;
 pub mod shell;
 pub mod split;
+pub mod tabs;
 pub mod terminal;
 mod unicode_tables;
 
@@ -27,6 +28,7 @@ pub use layout::{Frame, Hit, Layout, Metrics, RowSpot};
 pub use parser::{luminance, parse_color};
 pub use selection::{GridPoint, SearchMatch, Selection};
 pub use session::{Session, SessionHandler, SessionOptions};
+pub use tabs::{SavedTab, TabColor};
 pub use terminal::{ColorScheme, CursorShape, Event, MouseFormat, MouseMode, Terminal};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

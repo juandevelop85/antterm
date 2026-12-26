@@ -2,9 +2,11 @@
 use crate::input::{ALT, CMD, CTRL, SHIFT};
 use crate::parser::parse_color;
 use crate::session::home;
+use crate::tabs::replace;
 use crate::terminal::{ColorScheme, CursorShape};
 use std::collections::{BTreeMap, HashMap};
-use std::path::PathBuf;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KeyTrigger {
@@ -118,6 +120,10 @@ pub struct Config {
     pub git_panel_width: f64,
     pub git_pull_requests: bool,
     pub command_cards: bool,
+    /// Barra de pestañas: top | left | right.
+    pub tab_position: String,
+    /// Ancho inicial de la barra vertical.
+    pub tab_bar_width: f64,
     pub command: Option<String>,
     pub working_directory: Option<String>,
     pub window_cols: usize,
@@ -130,7 +136,7 @@ const ACTIONS: &str = " new_window new_tab close_surface close_window close_tab 
 new_split goto_split resize_split equalize_splits toggle_split_zoom copy_to_clipboard paste_from_clipboard \
 select_all increase_font_size decrease_font_size reset_font_size clear_screen reset scroll_to_top \
 scroll_to_bottom scroll_page_up scroll_page_down start_search navigate_search toggle_fullscreen \
-toggle_git_panel previous_command next_command open_config reload_config text quit unbind ";
+toggle_git_panel rename_tab toggle_tab_pin tab_color tab_position previous_command next_command open_config reload_config text quit unbind ";
 
 #[cfg(target_os = "macos")]
 const KEYS: &str = r"cmd+n=new_window|cmd+t=new_tab|cmd+w=close_surface|cmd+alt+w=close_tab|cmd+shift+w=close_window|cmd+q=quit
@@ -199,6 +205,7 @@ impl Default for Config {
             padding_x: 8.0, padding_y: 6.0, cell_height_adjust: 0.0, background_opacity: 1.0, unfocused_split_opacity: 0.75,
             scrollback_lines: 10_000, option_as_alt: "false".into(), copy_on_select: false, confirm_close: true,
             paste_protection: true, bold_is_bright: false, git_panel: "auto".into(), git_panel_width: 360.0, git_pull_requests: true, command_cards: true,
+            tab_position: "top".into(), tab_bar_width: 200.0,
             command: None, working_directory: None, window_cols: 100, window_rows: 30, keybinds: default_keybinds(), errors: Vec::new(),
         }
     }
@@ -233,6 +240,21 @@ impl Config {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Config::default(),
             Err(_) => Config { errors: vec![format!("No se pudo leer {}", path.display())], ..Default::default() },
         }
+    }
+    /// Cambia una sola clave del archivo. Si no existe, parte de `template`. Un enlace se conserva: se escribe en su destino.
+    pub fn save_value(path: &Path, key: &str, value: &str, template: &str) -> Result<(), String> {
+        let failed = |e: std::io::Error| format!("No se pudo escribir {}: {e}", path.display());
+        if std::fs::symlink_metadata(path).is_err() {
+            return replace(path, with_value(template, key, value).as_bytes(), 0o644);
+        }
+        let real = path.canonicalize().map_err(failed)?;
+        let permissions = std::fs::metadata(&real).map_err(failed)?.permissions();
+        if permissions.readonly() {
+            return Err(format!("{} es de solo lectura", real.display()));
+        }
+        std::fs::OpenOptions::new().write(true).open(&real).map_err(failed)?;
+        let text = std::fs::read_to_string(&real).map_err(failed)?;
+        replace(&real, with_value(&text, key, value).as_bytes(), permissions.mode() & 0o7777)
     }
     pub fn parse(text: &str) -> Config {
         let (mut c, defaults) = (Config::default(), Config::default());
@@ -345,6 +367,8 @@ impl Config {
             "git-panel-width" => range(&mut self.git_panel_width, d.git_panel_width, v, 280.0, 900.0),
             "git-pull-requests" => flag(&mut self.git_pull_requests, d.git_pull_requests),
             "command-cards" => flag(&mut self.command_cards, d.command_cards),
+            "tab-position" => choice(&mut self.tab_position, &["top", "left", "right"]),
+            "tab-bar-width" => range(&mut self.tab_bar_width, d.tab_bar_width, v, 120.0, 400.0),
             "command" => {
                 self.command = text(v);
                 Some(())
@@ -396,6 +420,26 @@ impl Config {
         }
         t
     }
+}
+
+/// El texto con `clave = valor` y todo lo demás igual. Cambia la última asignación, que es la que vale; si no hay,
+/// la añade bajo su ejemplo comentado o al final.
+pub fn with_value(text: &str, key: &str, value: &str) -> String {
+    let end = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let assigns = |l: &str| l.split_once('=').is_some_and(|(k, _)| k.trim() == key);
+    let mut lines: Vec<String> = text.split_inclusive('\n').map(Into::into).collect();
+    let new = format!("{key} = {value}");
+    if let Some(l) = lines.iter_mut().rev().find(|l| assigns(l)) {
+        let tail = l[l.trim_end_matches(['\r', '\n']).len()..].to_string();
+        *l = new + &tail;
+        return lines.concat();
+    }
+    let at = lines.iter().rposition(|l| l.trim_start().strip_prefix('#').is_some_and(assigns)).map_or(lines.len(), |i| i + 1);
+    if let Some(l) = at.checked_sub(1).map(|i| &mut lines[i]).filter(|l| !l.ends_with('\n')) {
+        l.push_str(end)
+    }
+    lines.insert(at, new + end);
+    lines.concat()
 }
 
 /// Interpreta \xNN, \n, \r, \t, \e y \\ en la acción text:.

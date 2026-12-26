@@ -12,6 +12,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 mod cards;
+mod tabs;
 
 struct Test {
     app: Rc<App>,
@@ -25,7 +26,7 @@ impl Test {
     fn check(&self, name: &str, ok: bool) {
         let mode = Some(self.mode.get()).filter(|m| !m.is_empty()).map_or(String::new(), |m| format!("{m}: "));
         println!("{} {mode}{name}", if ok { "✓" } else { "✗" });
-        if !ok {
+        if !ok && self.app.current().and_then(|w| w.current()).is_some() {
             let p = &self.tab().panel;
             println!("  panel: libre={} operación={:?} aviso={:?}", p.is_idle(), p.snapshot().operation.map(|o| o.verb()), p.notice())
         }
@@ -76,7 +77,7 @@ pub fn prepare() {
     for (name, dir) in [("HOME", home()), ("XDG_CACHE_HOME", home().join("cache"))] {
         std::env::set_var(name, dir)
     }
-    ["XDG_CONFIG_HOME", "ANTTERM_CONFIG"].iter().for_each(|name| std::env::remove_var(name))
+    ["XDG_CONFIG_HOME", "XDG_STATE_HOME", "ANTTERM_CONFIG"].iter().for_each(|name| std::env::remove_var(name))
 }
 
 pub fn start(app: Rc<App>, dir: String) {
@@ -87,6 +88,7 @@ pub fn start(app: Rc<App>, dir: String) {
         terminal(&t, false).await;
         git(&t).await;
         cards::cards(&t).await;
+        tabs::tabs(&t).await;
         println!("{} correctas, {} con fallo", t.ok.get(), t.bad.get());
         let _ = std::fs::remove_dir_all(std::env::temp_dir().join(format!("antterm-prueba-{}", std::process::id())));
         let _ = std::fs::remove_dir_all(home());

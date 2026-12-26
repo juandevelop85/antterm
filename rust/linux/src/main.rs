@@ -6,13 +6,14 @@ mod draw;
 mod panel;
 mod smoke;
 mod split;
+mod tabbar;
 mod ui;
 mod view;
 mod window;
 
-use antterm_core::{git, Config, VERSION};
+use antterm_core::{git, tabs, Config, SavedTab, VERSION};
 use gtk::{gio, glib, prelude::*};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use window::{Launch, Window};
 
@@ -20,6 +21,10 @@ pub struct App {
     pub gtk: gtk::Application,
     config: RefCell<Rc<Config>>,
     pub windows: RefCell<Vec<Rc<Window>>>,
+    /// Fijadas sin ventana: al arrancar, todas; después, las de ventanas cerradas.
+    pub parked: RefCell<Vec<SavedTab>>,
+    stored: RefCell<Vec<SavedTab>>,
+    warned: Cell<bool>,
 }
 impl App {
     pub fn config(&self) -> Rc<Config> {
@@ -42,7 +47,47 @@ impl App {
             "quit" => self.quit(),
             "open_config" => self.open_config(),
             "reload_config" => self.reload(Config::load()),
+            "tab_position" => self.set_tab_position(arg),
             _ => self.current().iter().for_each(|w| w.perform(name, arg)),
+        }
+    }
+    /// Guarda las fijadas si algo cambió.
+    pub fn tabs_changed(&self) {
+        let mut now = self.parked.borrow().clone();
+        for w in self.windows.borrow().iter() {
+            now.extend(w.tabs.borrow().iter().filter(|t| t.pinned.get()).map(|t| t.saved()))
+        }
+        if now == *self.stored.borrow() {
+            return;
+        }
+        let r = tabs::save(&tabs::state_path(), &now);
+        self.stored.replace(now);
+        if let Err(e) = r {
+            if !self.warned.replace(true) {
+                self.alert("No se pudieron guardar las pestañas fijadas", &e)
+            }
+        }
+    }
+    fn alert(&self, title: &str, text: &str) {
+        ui::alert(self.current().map(|w| w.win.clone().upcast()).as_ref(), title, text)
+    }
+    /// Cambia la barra al momento y lo guarda en la configuración, sin tocar el resto.
+    fn set_tab_position(&self, p: &str) {
+        if !["top", "left", "right"].contains(&p) {
+            return;
+        }
+        let c = Rc::new(Config { tab_position: p.into(), ..(*self.config()).clone() });
+        self.config.replace(c.clone());
+        self.show_position();
+        self.windows.borrow().iter().for_each(|w| w.place_bar(&c));
+        if let Err(e) = Config::save_value(&Config::default_path(), "tab-position", p, include_str!("../data/config.example")) {
+            self.alert("No se pudo guardar la posición", &format!("{e}\nSe aplica solo en esta sesión."))
+        }
+    }
+    /// Marca la posición actual en el menú.
+    fn show_position(&self) {
+        if let Some(a) = self.gtk.lookup_action("tab-position").and_downcast::<gio::SimpleAction>() {
+            a.set_state(&self.config().tab_position.to_variant())
         }
     }
     fn tab(self: &Rc<Self>, l: Launch) {
@@ -64,6 +109,7 @@ impl App {
     pub fn reload(&self, c: Config) {
         let c = Rc::new(c);
         self.config.replace(c.clone());
+        self.show_position();
         ui::style(&c);
         self.windows.borrow().iter().for_each(|w| w.apply(&c));
         self.show_errors()
@@ -154,7 +200,7 @@ fn main() -> glib::ExitCode {
         flags |= gio::ApplicationFlags::NON_UNIQUE
     }
     let gtk = gtk::Application::new(Some("dev.antterm.app"), flags);
-    let app = Rc::new(App { gtk: gtk.clone(), config: RefCell::default(), windows: RefCell::default() });
+    let app = Rc::new(App { gtk: gtk.clone(), config: RefCell::default(), windows: RefCell::default(), parked: RefCell::default(), stored: RefCell::default(), warned: Cell::default() });
 
     let (a, testing) = (app.clone(), smoke.is_some());
     gtk.connect_startup(move |g| {
@@ -177,6 +223,17 @@ fn main() -> glib::ExitCode {
             }
         });
         g.add_action(&run);
+        let place = gio::SimpleAction::new_stateful("tab-position", Some(glib::VariantTy::STRING), &a.config().tab_position.to_variant());
+        let me = Rc::downgrade(&a);
+        place.connect_activate(move |_, v| {
+            if let (Some(a), Some(s)) = (me.upgrade(), v.and_then(|v| v.str())) {
+                a.perform(&format!("tab_position:{s}"))
+            }
+        });
+        g.add_action(&place);
+        let saved = tabs::load(&tabs::state_path());
+        a.stored.replace(saved.clone());
+        a.parked.replace(saved);
         let about = gio::SimpleAction::new("about", None);
         let me = Rc::downgrade(&a);
         about.connect_activate(move |_, _| {

@@ -114,9 +114,20 @@ AntBuf ant_config_load(void);
 AntBuf ant_config_parse(const uint8_t *_Nullable p, size_t n);
 AntBuf ant_config_path(void);
 AntBuf ant_config_unescape(const uint8_t *_Nullable p, size_t n);
+// Clave, valor, plantilla y ruta. Devuelve el error; sin valor si fue bien.
+AntBuf ant_config_save(const uint8_t *_Nullable p, size_t n);
 AntBuf ant_key_trigger(const uint8_t *_Nullable p, size_t n);
 double ant_luminance(uint32_t color);
 AntBuf ant_version(void);
+
+// Pestañas (rust/core/src/tabs.rs)
+size_t ant_tab_place(const uint8_t *_Nullable pinned, size_t n, size_t from, size_t to);
+AntBuf ant_tab_name(const uint8_t *_Nullable p, size_t n);
+bool ant_tab_moved(const uint8_t *_Nullable p, size_t n, const uint8_t *_Nullable configured, size_t m);
+AntBuf ant_tab_colors(void);
+AntBuf ant_tabs_load(void);
+// Devuelve el error; sin valor si fue bien.
+AntBuf ant_tabs_save(const uint8_t *_Nullable p, size_t n);
 
 // Git: nombre de la operación y argumentos (rust/ffi/src/git.rs).
 AntBuf ant_git(const uint8_t *_Nullable p, size_t n);
